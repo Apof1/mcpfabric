@@ -23,7 +23,7 @@ as the local player, on a dedicated server when it should act as an operator, or
 
 ## Summary
 
-Lets Claude or any other MCP client play Minecraft, build, and run a server. Fabric and NeoForge, Minecraft 1.21.1 to 26.4, 114 tools.
+Lets Claude or any other MCP client play Minecraft, build, and run a server. Fabric and NeoForge, Minecraft 1.21.1 to 26.3, 127 tools.
 
 ## Description
 

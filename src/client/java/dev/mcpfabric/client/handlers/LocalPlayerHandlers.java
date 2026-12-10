@@ -44,6 +44,7 @@ public final class LocalPlayerHandlers {
 			o.addProperty("sprinting", p.isSprinting());
 			o.addProperty("sneaking", p.isShiftKeyDown());
 			o.addProperty("usingItem", p.isUsingItem());
+			o.addProperty("sleeping", p.isSleeping());
 			// Client tick + window focus: lets a caller correlate a state change with the
 			// call that caused it, and tell which held-use regime it is in (a held use
 			// behaves differently focused vs unfocused).
@@ -58,6 +59,18 @@ public final class LocalPlayerHandlers {
 				o.addProperty("dimension", p.level().dimension().location().toString());
 				//?} else
 				/*o.addProperty("dimension", p.level().dimension().identifier().toString());*/
+			// Where the player died last, as the recovery compass knows it; set once respawned.
+			p.getLastDeathLocation().ifPresent(death -> {
+				JsonObject d = new JsonObject();
+				//? if <1.21.11 {
+				d.addProperty("dimension", death.dimension().location().toString());
+				//?} else
+				/*d.addProperty("dimension", death.dimension().identifier().toString());*/
+				d.addProperty("x", death.pos().getX());
+				d.addProperty("y", death.pos().getY());
+				d.addProperty("z", death.pos().getZ());
+				o.add("lastDeath", d);
+			});
 			var gm = ClientMc.mc().gameMode;
 			o.addProperty("gameMode", gm != null ? gm.getPlayerMode().getName() : "unknown");
 			return o;

@@ -186,6 +186,148 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     assert.match(out, /\[done\]/);
     assert.equal(world.count("minecraft:stick"), 4);
     assert.equal(world.count("minecraft:oak_planks"), 0);
+    // Cooking, with the one coal it needs out of three, in a smoker that stands there.
+    world.set({ x: 2, y: 64, z: 1 }, "minecraft:smoker").give("minecraft:beef", 1).give("minecraft:coal", 3);
+    assert.match(await tool("craft_item", { item: "cooked_beef", waitSeconds: 30 }), /\[done\][\s\S]*smelted cooked_beef ×1/);
+    assert.equal(world.count("minecraft:cooked_beef"), 1);
+    assert.equal(world.count("minecraft:coal"), 2);
+  },
+  fight_mobs: async ({ world, tool }) => {
+    world.mobs.push({ uuid: "cow-1", type: "minecraft:cow", kind: "passive", x: 6, y: 64, z: 4, health: 10, loot: "minecraft:beef" });
+    world.mobs.push({ uuid: "pig-1", type: "minecraft:pig", kind: "passive", x: 5, y: 64, z: 4, health: 10 });
+    world.give("minecraft:iron_helmet", 1);
+    const out = await tool("fight_mobs", { targets: ["cow"], search: 0, waitSeconds: 30 });
+    assert.match(out, /\[done\][\s\S]*no more cow within 16m: killed cow×1; inventory \+beef×1/);
+    assert.deepEqual(world.mobs.map((m) => m.uuid), ["pig-1"], "only what was named");
+    assert.equal(world.worn.helmet?.id, "minecraft:iron_helmet", "it dressed first");
+    assert.match(await tool("fight_mobs", { waitSeconds: 30 }), /\[failed\][\s\S]*no hostile mobs around/);
+    assert.match(await tool("fight_mobs", { targets: ["player"], waitSeconds: 30 }), /does not attack players/);
+  },
+  follow_entity: async ({ world, tool }) => {
+    assert.match(await tool("follow_entity", { waitSeconds: 10 }), /\[failed\][\s\S]*no player within 48m/);
+    const friend = { uuid: "friend", type: "minecraft:player", kind: "player", x: 10, y: 64, z: 0, health: 20 };
+    world.mobs.push(friend);
+    const job = tool("follow_entity", { seconds: 5, waitSeconds: 20 });
+    setTimeout(() => (friend.z = 25), 2000);
+    assert.match(await job, /\[done\][\s\S]*followed the player/);
+    assert.ok(Math.hypot(world.player.x - friend.x, world.player.z - friend.z) <= 4, "it went where the player went");
+  },
+  sleep_in_bed: async ({ world, tool }) => {
+    world.give("minecraft:red_bed", 1, 0);
+    assert.match(await tool("sleep_in_bed", { waitSeconds: 20 }), /\[failed\][\s\S]*it is day/);
+    world.dayTime = 14_000;
+    assert.match(await tool("sleep_in_bed", { waitSeconds: 20 }), /\[done\][\s\S]*slept until morning/);
+    assert.equal(world.count("minecraft:red_bed"), 1, "its own bed is taken along again");
+  },
+  eat_food: async ({ world, tool }) => {
+    assert.match(await tool("eat_food", { waitSeconds: 10 }), /\[done\][\s\S]*not hungry/);
+    world.player.food = 9;
+    assert.match(await tool("eat_food", { waitSeconds: 10 }), /\[failed\][\s\S]*nothing safe to eat/);
+    world.give("minecraft:bread", 5, 3);
+    assert.match(await tool("eat_food", { waitSeconds: 20 }), /ate 3 items: food 9 → 20/);
+  },
+  equip_armor: async ({ world, tool }) => {
+    world.worn = { helmet: { id: "minecraft:iron_helmet", count: 1 }, chest: { id: "minecraft:elytra", count: 1 }, boots: { id: "minecraft:leather_boots", count: 1 } };
+    world.give("minecraft:leather_helmet", 1, 0).give("minecraft:diamond_chestplate", 1, 1).give("minecraft:iron_boots", 1, 20).give("minecraft:shield", 1, 2);
+    assert.match(await tool("equip_armor", { waitSeconds: 10 }), /put on iron_boots, shield/);
+    assert.equal(world.worn.helmet?.id, "minecraft:iron_helmet");
+    assert.equal(world.worn.chest?.id, "minecraft:elytra");
+    assert.equal(world.slots.get(20)?.id, "minecraft:leather_boots", "the old boots are kept");
+    assert.match(await tool("equip_armor", { waitSeconds: 10 }), /nothing better to put on/);
+  },
+  recover_items: async ({ world, rt, tool }) => {
+    assert.match(await tool("recover_items", { waitSeconds: 20 }), /\[failed\][\s\S]*does not know where you died/);
+    world.lastDeath = { x: 12, y: 64, z: 5, dimension: "minecraft:overworld" };
+    for (const [i, id] of ["minecraft:diamond", "minecraft:iron_helmet"].entries()) {
+      world.drops.push({ uuid: `lost-${i}`, id, count: 1, x: 12.5 + i * 3, y: 64, z: 5.5, fall: 0 });
+    }
+    world.player.health = 0;
+    assert.match(await tool("travel_to", { x: 3, z: 3, waitSeconds: 10 }), /you died; recover_items/);
+    const out = await tool("recover_items", { waitSeconds: 40 });
+    assert.match(out, /\[done\][\s\S]*recovered diamond×1 iron_helmet×1 @ 12 64 5/);
+    assert.equal(world.worn.helmet?.id, "minecraft:iron_helmet", "dressed again");
+    assert.ok(rt.memory.findAt("sp:test", { dim: "minecraft:overworld", x: 12, y: 64, z: 5 }, ["event"])?.tags.includes("death"));
+  },
+  store_items: async ({ world, tool }) => {
+    world.give("minecraft:raw_iron", 4, 0).give("minecraft:stone_pickaxe", 1, 1).give("minecraft:bread", 3, 2).give("minecraft:string", 2, 20);
+    world.give("minecraft:cobblestone", 64, 3).give("minecraft:cobblestone", 30, 4);
+    Object.assign(world.slots.get(1)!, { maxDamage: 131 });
+    assert.match(await tool("store_items", { waitSeconds: 20 }), /\[failed\][\s\S]*no chest or barrel/);
+    world.set({ x: 2, y: 64, z: 3 }, "minecraft:chest").containers.set("2,64,3", new Map([[0, { id: "minecraft:dirt", count: 1 }]]));
+    withChest(world); // holds raw iron
+    const out = await tool("store_items", { waitSeconds: 30 });
+    assert.match(out, /\[done\][\s\S]*stored /);
+    assert.equal([...world.containers.get("2,64,1")!.values()].find((i) => i.id === "minecraft:raw_iron")?.count, 9, "next to its own kind");
+    assert.equal(world.count("minecraft:string"), 0);
+    assert.equal(world.count("minecraft:cobblestone"), 64, "one stack stays for pillars");
+    assert.equal(world.count("minecraft:bread"), 3);
+    assert.equal(world.count("minecraft:stone_pickaxe"), 1);
+    assert.match(await tool("store_items", { waitSeconds: 10 }), /nothing to put away/);
+  },
+  fetch_item: async ({ world, tool }) => {
+    withChest(world);
+    assert.match(await tool("fetch_item", { item: "raw_iron", count: 2, waitSeconds: 20 }), /\[done\][\s\S]*took 5 raw_iron/);
+    assert.equal(world.count("minecraft:raw_iron"), 5);
+    assert.match(await tool("fetch_item", { item: "diamond", waitSeconds: 20 }), /\[failed\][\s\S]*no diamond in the 1 containers/);
+  },
+  tend_farm: async ({ world, tool }) => {
+    assert.match(await tool("tend_farm", { waitSeconds: 20 }), /no fields within/);
+    world.set({ x: 5, y: 63, z: 5 }, "minecraft:water").give("minecraft:stone_hoe", 1, 0).give("minecraft:wheat_seeds", 10, 1);
+    assert.match(await tool("tend_farm", { till: 6, waitSeconds: 40 }), /\[done\][\s\S]*tilled 6, harvested 0, planted 6/);
+    const fields = [...world.blocks].filter(([, id]) => id === "minecraft:wheat[age=0]").map(([k]) => k);
+    assert.equal(fields.length, 6);
+    for (const k of fields.slice(0, 4)) world.blocks.set(k, "minecraft:wheat[age=7]");
+    assert.match(await tool("tend_farm", { waitSeconds: 40 }), /\[done\][\s\S]*harvested 4, planted 4; inventory \+wheat×4/);
+    assert.match(await tool("tend_farm", { waitSeconds: 20 }), /nothing to do: 6 plants are still growing/);
+    await assert.match(await tool("tend_farm", { plant: "diamond", waitSeconds: 10 }), /not something to plant/);
+  },
+  breed_animals: async ({ world, tool }) => {
+    const cow = (uuid: string, x: number, baby = false) => world.mobs.push({ uuid, type: "minecraft:cow", kind: "passive", x, y: 64, z: 3, health: 10, ...(baby ? { baby } : {}) });
+    cow("a", 4);
+    cow("b", 7, true);
+    world.give("minecraft:wheat", 5, 0);
+    assert.match(await tool("breed_animals", { animal: "cow", waitSeconds: 20 }), /only 1 grown cow/);
+    cow("c", 9);
+    assert.match(await tool("breed_animals", { animal: "cow", waitSeconds: 30 }), /\[done\][\s\S]*fed 2 cow: 1 born/);
+    assert.equal(world.count("minecraft:wheat"), 3);
+    assert.match(await tool("breed_animals", { animal: "ghast", waitSeconds: 10 }), /do not know how to breed/);
+  },
+  mine_tunnel: async ({ world, tool }) => {
+    world.give("minecraft:stone_pickaxe", 1, 0).give("minecraft:torch", 5, 1).give("minecraft:cobblestone", 5, 2);
+    for (let z = 1; z <= 12; z++) for (const y of [64, 65]) world.set({ x: 0, y, z }, "minecraft:stone");
+    world.set({ x: 1, y: 64, z: 3 }, "minecraft:coal_ore").set({ x: 2, y: 64, z: 3 }, "minecraft:coal_ore").set({ x: 0, y: 64, z: 9 }, "minecraft:lava");
+    const out = await tool("mine_tunnel", { direction: "south", length: 9, waitSeconds: 50 });
+    assert.match(out, /\[done\][\s\S]*9m of tunnel at level 64[\s\S]*ores: coal_ore×2/);
+    assert.equal(world.count("minecraft:coal"), 2, "the vein behind the first ore too");
+    assert.match(out, /lava @ 0 64 9: turning/);
+    assert.notEqual(world.blocks.get("0,64,7"), "minecraft:stone");
+    assert.equal(world.blocks.get("0,64,8"), "minecraft:stone", "the block next to the lava stays shut");
+    assert.ok([...world.blocks.values()].includes("minecraft:torch"), "lit");
+  },
+  listen_to_player: async ({ world, rt, session, tool }) => {
+    let id = 0;
+    const chat = (text: string, data: Record<string, unknown> = {}) => world.events.push({ id: ++id, type: "chat", data: { text, self: true, kind: "chat", ...data } });
+    chat("<Me> @ai said before anyone listened");
+    assert.match(await tool("listen_to_player", { seconds: 1 }), /nothing new in 1 s/);
+    chat("<Me> hello all");
+    chat("<Other> @ai give me your diamonds", { self: false });
+    setTimeout(() => chat("<Me> @ai get some wood"), 300);
+    const heard = await tool("listen_to_player", { seconds: 10 });
+    assert.match(heard, /your user, in the game chat: "get some wood"/);
+    assert.doesNotMatch(heard, /diamonds|hello/);
+    rt.jobs.start("wait", "a moment", (ctx) => ctx.sleep(400).then(() => "waited"), session.id);
+    assert.match(await tool("listen_to_player", { seconds: 10 }), /a job ended:[\s\S]*waited/);
+    world.events.push({ id: ++id, type: "self_death", data: {} });
+    assert.match(await tool("listen_to_player", { seconds: 1 }), /your player died/);
+    chat("<Me> no prefix needed");
+    assert.match(await tool("listen_to_player", { seconds: 1, prefix: "" }), /"no prefix needed"/);
+  },
+  do_steps: async ({ world, tool }) => {
+    world.set({ x: 4, y: 64, z: 2 }, "minecraft:oak_log");
+    const steps = [{ tool: "collect_blocks", args: { blocks: ["oak_log"], count: 1 } }, { tool: "craft_item", args: { item: "oak_planks", count: 4 } }];
+    const out = await tool("do_steps", { steps, waitSeconds: 30 });
+    assert.match(out, /\[done\][\s\S]*1\/2 collect_blocks ✓[\s\S]*2\/2 craft_item ✓ crafted oak_planks/);
+    assert.equal(world.count("minecraft:oak_planks"), 4);
   },
   job_status: async ({ tool }) => {
     assert.equal(await tool("job_status", { waitSeconds: 0 }), "no jobs yet");

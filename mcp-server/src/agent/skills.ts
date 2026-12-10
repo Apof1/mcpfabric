@@ -40,11 +40,12 @@ import type { Memory } from "./memory.js";
 import { poiTitle } from "./observe.js";
 import { collectRecipes, formatPlan, plan, type PlanStep } from "./planner.js";
 import type { AgentRuntime } from "./runtime.js";
+import { Guard, readyTools, vitals, waitFor } from "./survival.js";
 import { chunkOf } from "./worldmap.js";
 
 /** Eye height of a standing player and vanilla survival block reach. */
 const EYE = 1.62;
-const REACH = 4.5;
+export const REACH = 4.5;
 /** Horizontal length of one navigation segment; the A* walker has a bounded node budget. */
 const SEGMENT = 40;
 
@@ -52,64 +53,14 @@ export const eyeOf = (s: Pos): Pos => ({ x: s.x, y: s.y + EYE, z: s.z });
 export const centerOf = (b: Pos): Pos => ({ x: b.x + 0.5, y: b.y + 0.5, z: b.z + 0.5 });
 const posKey = (p: Pos) => `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
 
-function isNotFound(err: unknown): boolean {
+export function isNotFound(err: unknown): boolean {
   return err instanceof BridgeError && err.code === "not_found";
 }
 
-/** Poll `check` every 200 ms until it returns true or `timeoutMs` passes. */
-export async function waitFor(ctx: JobContext, check: () => Promise<boolean>, timeoutMs: number, everyMs = 200): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await check()) return true;
-    await ctx.sleep(everyMs);
-  }
-  return check();
-}
-
-/** Stop the job when health is low: the model should retreat or heal instead of pressing on. */
-async function vitals(rt: AgentRuntime, minHealth: number): Promise<SelfState> {
-  const s = await rt.body.self();
-  if (s.health <= minHealth) {
-    throw new JobFailure(`stopped for safety: health ${s.health.toFixed(0)}/${s.maxHealth.toFixed(0)} (limit ${minHealth}) — retreat, eat or heal first`);
-  }
-  return s;
-}
-
 /**
- * Self-defence reflex for jobs: hit a hostile mob in melee range (never a creeper — hitting one
- * does not stop the fuse). Mobs otherwise push the bot around until navigation gives up.
+ * Wait for the active navigation to end. Returns its final state, or `stuck` / `timeout`, or
+ * `interrupted` when a fight made the bot leave its path: plan again from where it is now.
  */
-export class Guard {
-  private last = 0;
-
-  constructor(
-    private readonly rt: AgentRuntime,
-    private readonly ctx: JobContext,
-  ) {}
-
-  /** Attack once if something hostile is close; returns whether it did. Rate-limited to the attack cooldown. */
-  async check(): Promise<boolean> {
-    if (Date.now() - this.last < 650) return false;
-    this.last = Date.now();
-    let mobs: NearbyEntity[];
-    try {
-      mobs = await this.rt.body.entities(5, ["hostile"]);
-    } catch {
-      return false; // perception unavailable (older mod): no reflex
-    }
-    const target = mobs.find((m) => m.distance <= 3.2 && !/creeper/.test(m.type));
-    if (!target) return false;
-    try {
-      if ((await this.rt.body.attack(target.uuid)).ok === false) return false; // out of reach
-    } catch {
-      return false;
-    }
-    this.ctx.log(`hit ${shortId(target.type)} @ ${fmtPos(target)}`);
-    return true;
-  }
-}
-
-/** Wait for the active navigation to end. Returns its final state, or `stuck` / `timeout`. */
 export async function waitNavigation(rt: AgentRuntime, ctx: JobContext, timeoutMs: number): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   const guard = new Guard(rt, ctx);
@@ -118,7 +69,7 @@ export async function waitNavigation(rt: AgentRuntime, ctx: JobContext, timeoutM
   let lastProgress = Date.now();
   for (;;) {
     await ctx.sleep(250);
-    if (await guard.check()) lastProgress = Date.now(); // fighting back is not being stuck
+    if ((await guard.check()) === "moved") return "interrupted";
     const st = await rt.body.navStatus();
     if (!st.active) return st.state;
     // A finished step is progress even on a detour; digging and pillaring are bounded by the walker itself.
@@ -225,7 +176,7 @@ export async function travel(rt: AgentRuntime, ctx: JobContext, target: Pos & { 
   let segments = 0;
   for (let i = 0; i < 300; i++) {
     ctx.checkpoint();
-    const self = await vitals(rt, minHealth);
+    const self = await vitals(rt, ctx, minHealth);
     const left = distance(self, target);
     ctx.progress(`${fmtDistance(left)} to ${fmtPos(target)}`);
     if (left <= reach + 0.75) return `arrived near ${fmtPos(target)} after ${segments} segment${segments === 1 ? "" : "s"}`;
@@ -255,7 +206,7 @@ export async function travel(rt: AgentRuntime, ctx: JobContext, target: Pos & { 
     segments++;
     if (end === "reached") {
       failures = 0;
-    } else {
+    } else if (end !== "interrupted") {
       failures++;
       ctx.log(`segment toward ${fmtPos(started.pos)} ended: ${end}`);
       if (failures >= 4) throw new JobFailure(`navigation keeps failing near ${fmtPos(self)} (${end})`);
@@ -334,10 +285,14 @@ export interface CollectOptions {
   dig?: boolean;
 }
 
+/** Pick drops up when this many lie around, or before moving on farther than this. */
+const DROPS_AT_ONCE = 5;
+const DROPS_NEAR = 6;
+
 /** Buried blocks are only tunnelled to when this close: a long tunnel is better planned by the model. */
 const BURIED_RANGE = 16;
 
-function itemDelta(before: Record<string, number>, after: Record<string, number>): Record<string, number> {
+export function itemDelta(before: Record<string, number>, after: Record<string, number>): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [id, n] of Object.entries(after)) {
     const d = n - (before[id] ?? 0);
@@ -354,11 +309,24 @@ export async function collect(rt: AgentRuntime, ctx: JobContext, opts: CollectOp
   const dig = opts.dig ?? true;
   const deadline = Date.now() + (opts.maxSeconds ?? 300) * 1000;
   const before = await rt.body.itemCounts();
+  await readyTools(rt);
   const skip = new Set<string>();
   let broken = 0;
   let misses = 0;
   const what = ids.map(shortId).join("/");
+  // Drops are picked up a few at a time: stopping for each one takes longer than mining it.
+  let lying: Pos[] = [];
+  let carried = 0;
+  const pickUp = async () => {
+    if (lying.length === 0) return;
+    const spots = lying;
+    lying = [];
+    if (!(await pickUpDrops(rt, ctx, spots, carried, { maxWalks: spots.length + 2, dig }))) {
+      ctx.log(`the drop${spots.length === 1 ? "" : "s"} at ${fmtPos(spots[0]!)} ${spots.length === 1 ? "is" : "are"} still on the ground`);
+    }
+  };
   const done = async (prefix: string) => {
+    await pickUp();
     const gained = itemDelta(before, await rt.body.itemCounts());
     return `${prefix}: broke ${broken}/${opts.count} ${what}; inventory +${fmtItems(gained) || "nothing"}`;
   };
@@ -369,7 +337,7 @@ export async function collect(rt: AgentRuntime, ctx: JobContext, opts: CollectOp
     ctx.checkpoint();
     if (Date.now() > deadline) throw new JobFailure(await done("time limit reached"));
     await guard.check();
-    const self = await vitals(rt, minHealth);
+    const self = await vitals(rt, ctx, minHealth);
     const eye = eyeOf(self);
     const { scan } = await rt.observe({ radius: Math.max(1, Math.ceil(radius / 16)), find: ids, findLimit: 64 });
     const candidates = (scan.found ?? []).filter((b) => !skip.has(posKey(b)) && distance(b, self) <= radius);
@@ -402,12 +370,16 @@ export async function collect(rt: AgentRuntime, ctx: JobContext, opts: CollectOp
     if (probe.bestSlot !== undefined && probe.bestSlot !== self.selectedSlot) await rt.body.selectHotbar(probe.bestSlot);
 
     const centre = centerOf(block);
+    if (lying.length >= DROPS_AT_ONCE || lying.some((p) => distance(p, block) > DROPS_NEAR)) {
+      await pickUp();
+      continue; // the nearest block may be another one now
+    }
     // A buried block is dug right up to, so the hole (and its drop) joins the tunnel.
     if (tunnel ? horizontalDistance(self, centre) > 1.6 || Math.abs(self.y - block.y) > 1.5 : distance(eye, centre) > REACH - 0.3) {
       ctx.progress(`${tunnel ? "tunnelling" : "walking"} to ${shortId(probe.id)} @ ${fmtPos(block)}`);
       try {
         await rt.body.pathTo(block, { reachRadius: tunnel ? 1.5 : 3.5, timeoutSeconds: tunnel ? 90 : 40, allowDig: dig });
-        await waitNavigation(rt, ctx, tunnel ? 95_000 : 45_000);
+        if ((await waitNavigation(rt, ctx, tunnel ? 95_000 : 45_000)) === "interrupted") continue;
       } catch (err) {
         if (!isNotFound(err)) throw err;
       }
@@ -421,15 +393,21 @@ export async function collect(rt: AgentRuntime, ctx: JobContext, opts: CollectOp
     }
 
     ctx.progress(`mining ${shortId(probe.id)} @ ${fmtPos(block)} (${broken}/${opts.count})`);
-    const carried = totalItems(await rt.body.itemCounts());
+    if (lying.length === 0) carried = totalItems(await rt.body.itemCounts());
     await rt.body.lookAt(centre);
     await rt.body.breakBlock(block);
     const limitMs = Math.min(30_000, 3000 + (probe.hardness ?? 1) * 6000);
-    const broke = await waitFor(ctx, async () => {
-      await guard.check();
+    let interrupted = false;
+    const isGone = async () => {
       const [b] = await rt.body.blocks([block]);
       return !!b && (b.air === true || b.id !== probe.id);
-    }, limitMs);
+    };
+    const broke = await waitFor(ctx, async () => {
+      interrupted = (await guard.check()) === "moved";
+      return (await isGone()) || interrupted;
+    }, limitMs, 75);
+    // Driven off before it broke: come back for it.
+    if (interrupted && !(await isGone())) continue;
     if (!broke) {
       await rt.body.stopBreaking().catch(() => undefined);
       skip.add(posKey(block));
@@ -438,50 +416,56 @@ export async function collect(rt: AgentRuntime, ctx: JobContext, opts: CollectOp
       continue;
     }
     broken++;
+    misses = 0;
     mined.push(block);
     ctx.log(`broke ${shortId(probe.id)} @ ${fmtPos(block)}`);
-    if (!(await pickUpDrops(rt, ctx, [block], carried))) ctx.log(`the drop at ${fmtPos(block)} is still on the ground`);
+    lying.push({ x: block.x, y: block.y, z: block.z });
   }
+  await pickUp();
   // Anything that bounced away or fell while other blocks were mined.
-  await pickUpDrops(rt, ctx, mined, totalItems(await rt.body.itemCounts()), 8);
+  await pickUpDrops(rt, ctx, mined, totalItems(await rt.body.itemCounts()), { maxWalks: 8, dig });
   return done("done");
 }
 
 /**
  * Walk onto dropped items lying near `spots` until the inventory grows. Items are located through
  * the client's entity list: a drop is never exactly where its block was (it falls, bounces), and
- * the pickup range around the player is barely more than a block.
+ * the pickup range around the player is barely more than a block. With `dig`, a drop that cannot
+ * be walked to (the player stands in a hollow, say) is dug to.
  */
-export async function pickUpDrops(rt: AgentRuntime, ctx: JobContext, spots: Pos[], carried: number, maxWalks = 3): Promise<boolean> {
+export async function pickUpDrops(
+  rt: AgentRuntime,
+  ctx: JobContext,
+  spots: Pos[],
+  carried: number,
+  { maxWalks = 3, dig = false }: { maxWalks?: number; dig?: boolean } = {},
+): Promise<boolean> {
   let got = false;
+  const unreachable = new Set<string>();
+  const nearSpots = (e: NearbyEntity) => spots.some((s) => horizontalDistance(e, centerOf(s)) <= 4 && Math.abs(e.y - s.y) <= 4);
   for (let walk = 0; walk < maxWalks; walk++) {
     ctx.checkpoint();
-    let drops: NearbyEntity[] = [];
+    let drop: NearbyEntity | undefined;
     // A fresh drop appears a tick or two after the block breaks.
-    for (let look = 0; look < 3 && drops.length === 0; look++) {
+    for (let look = 0; look < 3 && !drop; look++) {
       try {
-        drops = (await rt.body.entities(16, ["item"])).filter((e) => spots.some((s) => horizontalDistance(e, centerOf(s)) <= 4 && Math.abs(e.y - s.y) <= 4));
-      } catch {
+        drop = (await rt.body.entities(16, ["item"])).find((e) => nearSpots(e) && !unreachable.has(e.uuid));
+        if (drop) drop = await settled(rt, ctx, drop);
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
         return got; // perception unavailable (older mod)
       }
-      if (drops.length === 0) await ctx.sleep(250);
+      if (!drop) await ctx.sleep(250);
     }
-    const drop = drops[0];
-    if (!drop) return got;
-    try {
-      await rt.body.pathTo({ x: Math.floor(drop.x), y: Math.floor(drop.y + 0.2), z: Math.floor(drop.z) }, {
-        reachRadius: 0.5,
-        timeoutSeconds: 10,
-        // A drop is a few blocks away: not worth a tunnel or a pillar.
-        allowDig: false,
-        allowPillar: false,
-      });
-      await waitNavigation(rt, ctx, 12_000);
-    } catch (err) {
-      if (!isNotFound(err)) throw err;
-    }
+    // Gone, or it fell right onto the player.
+    if (!drop) return got || totalItems(await rt.body.itemCounts()) > carried;
+    const target = { x: Math.floor(drop.x), y: Math.floor(drop.y + 0.2), z: Math.floor(drop.z) };
+    // A drop is a few blocks away: walk if there is any way, and never pillar.
+    let walked = await walkToDrop(rt, ctx, target, false);
+    if (!walked && dig) walked = await walkToDrop(rt, ctx, target, true);
+    if (!walked) unreachable.add(drop.uuid);
     // Fresh drops cannot be picked up for 10 ticks; wait until the inventory actually grows.
-    if (await waitFor(ctx, async () => totalItems(await rt.body.itemCounts()) > carried, 1500, 250)) {
+    if (await waitFor(ctx, async () => totalItems(await rt.body.itemCounts()) > carried, walked ? 1500 : 500, 250)) {
       got = true;
       carried = totalItems(await rt.body.itemCounts());
     }
@@ -489,7 +473,33 @@ export async function pickUpDrops(rt: AgentRuntime, ctx: JobContext, spots: Pos[
   return got;
 }
 
-function totalItems(counts: Record<string, number>): number {
+/** The drop once it lies still: there is no path to an item in mid-air. Undefined when it is gone. */
+async function settled(rt: AgentRuntime, ctx: JobContext, drop: NearbyEntity): Promise<NearbyEntity | undefined> {
+  let last = drop;
+  // Bounded: an item in flowing water never lies still.
+  for (let look = 0; look < 12; look++) {
+    await ctx.sleep(150);
+    const now = (await rt.body.entities(16, ["item"])).find((e) => e.uuid === drop.uuid);
+    if (!now) return undefined;
+    if (distance(now, last) < 0.05) return now;
+    last = now;
+  }
+  return last;
+}
+
+/** False when there is no path to the drop. */
+async function walkToDrop(rt: AgentRuntime, ctx: JobContext, target: Pos, allowDig: boolean): Promise<boolean> {
+  try {
+    await rt.body.pathTo(target, { reachRadius: 0.5, timeoutSeconds: allowDig ? 20 : 10, allowDig, allowPillar: false });
+    await waitNavigation(rt, ctx, allowDig ? 22_000 : 12_000);
+    return true;
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+    return false;
+  }
+}
+
+export function totalItems(counts: Record<string, number>): number {
   return Object.values(counts).reduce((a, b) => a + b, 0);
 }
 
@@ -570,10 +580,10 @@ export async function holdItem(rt: AgentRuntime, item: string): Promise<void> {
 }
 
 /** Place a block from the inventory on free ground next to the player. */
-async function placeNextToPlayer(rt: AgentRuntime, ctx: JobContext, item: string): Promise<Pos> {
+export async function placeNextToPlayer(rt: AgentRuntime, ctx: JobContext, item: string): Promise<Pos> {
   const self = await rt.body.self();
   const fx = Math.floor(self.x);
-  const fy = Math.floor(self.y);
+  const fy = Math.floor(self.y + 0.2); // farmland and paths are a little lower than a block
   const fz = Math.floor(self.z);
   const spots: Pos[] = [];
   for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1], [2, 0], [0, 2], [-2, 0], [0, -2]] as const) {
@@ -660,12 +670,159 @@ async function runCraftStep(rt: AgentRuntime, ctx: JobContext, step: PlanStep): 
   ctx.log(`crafted ${shortId(id)} ×${produced}`);
 }
 
+/** The step with its recipe unlocked; the server tells the client a moment after the items arrive. */
+async function unlocked(rt: AgentRuntime, ctx: JobContext, step: PlanStep): Promise<PlanStep> {
+  if (step.recipe.known) return step;
+  const same = (r: Recipe) => r.known && r.type === step.recipe.type && JSON.stringify(r.ingredients) === JSON.stringify(step.recipe.ingredients);
+  let recipe: Recipe | undefined;
+  await waitFor(ctx, async () => {
+    recipe = (await rt.body.recipes([step.output.id])).find(same);
+    return recipe !== undefined;
+  }, 3000, 300);
+  if (!recipe) {
+    throw new JobFailure(`the recipe for ${shortId(step.output.id)} is still locked: pick up one of its ingredients first, the recipe book cannot place it yet`);
+  }
+  return { ...step, recipe };
+}
+
+// ----- smelt ------------------------------------------------------------------------------------
+
+/** Recipe type → the block that runs it and the time one item takes. Campfires are left to the model. */
+const STATIONS: Record<string, { block: string; seconds: number }> = {
+  smelting: { block: "minecraft:furnace", seconds: 10 },
+  blasting: { block: "minecraft:blast_furnace", seconds: 5 },
+  smoking: { block: "minecraft:smoker", seconds: 5 },
+};
+/** Furnace menus: input, fuel, result, then the player's main inventory and hotbar. */
+const INPUT = 0;
+const FUEL = 1;
+const RESULT = 2;
+
+/** How many items one piece burns for (at 10 s each), best fuel first. Wood comes last: it is worth more as wood. */
+const FUELS: [RegExp, number][] = [
+  [/:(coal|charcoal)$/, 8],
+  [/:blaze_rod$/, 12],
+  [/:dried_kelp_block$/, 20],
+  [/:coal_block$/, 80],
+  [/:(?!crimson_|warped_)\w+_planks$/, 1.5],
+  [/:(?!crimson_|warped_)\w+_(log|wood)$/, 1.5],
+  [/:stick$/, 0.5],
+];
+
+/** The fuel to burn for `items` pieces without touching what `keep` still needs. */
+export function chooseFuel(have: Record<string, number>, keep: Record<string, number>, items: number): { id: string; count: number } | undefined {
+  for (const [pattern, burns] of FUELS) {
+    for (const [id, n] of Object.entries(have)) {
+      const count = Math.ceil(items / burns);
+      if (pattern.test(id) && n - (keep[id] ?? 0) >= count) return { id, count };
+    }
+  }
+  return undefined;
+}
+
+/** Everything the given steps take in (over-estimated: their intermediates count too). */
+function reserved(steps: PlanStep[]): Record<string, number> {
+  const keep: Record<string, number> = {};
+  for (const s of steps) for (const [id, n] of Object.entries(s.inputs)) keep[id] = (keep[id] ?? 0) + n;
+  return keep;
+}
+
+/** Put exactly `count` of `item` from the inventory into a slot of the open furnace. */
+async function loadSlot(rt: AgentRuntime, item: string, count: number, slot: number): Promise<void> {
+  let left = count;
+  while (left > 0) {
+    const inv = await rt.body.inventory();
+    const stack = [...inv.hotbar, ...inv.main].find((i) => i.id === item);
+    if (!stack) throw new JobFailure(`ran out of ${shortId(item)} while loading the furnace`);
+    const from = stack.slot < 9 ? 30 + stack.slot : 3 + stack.slot - 9;
+    await rt.body.containerClick(from, "pickup");
+    if (stack.count <= left) {
+      await rt.body.containerClick(slot, "pickup");
+    } else {
+      for (let i = 0; i < left; i++) await rt.body.containerClick(slot, "pickup", 1);
+      await rt.body.containerClick(from, "pickup");
+    }
+    left -= Math.min(stack.count, left);
+  }
+}
+
+const inSlot = (st: ContainerState, slot: number) => st.slots.find((s) => s.slot === slot);
+
+/** Walk up to the station and open it. */
+async function openStation(rt: AgentRuntime, ctx: JobContext, at: Pos): Promise<ContainerState> {
+  const self = await rt.body.self();
+  if (distance(eyeOf(self), centerOf(at)) > REACH - 0.3) await travel(rt, ctx, at, { reach: 3 });
+  return (await openContainerAt(rt, ctx, at)).state;
+}
+
+/** A free furnace (or smoker, blast furnace) nearby, else one placed from the inventory, left open. */
+async function freeStation(rt: AgentRuntime, ctx: JobContext, block: string): Promise<Pos> {
+  const { scan, at } = await rt.observe({ radius: 2, find: [block], findLimit: 8 });
+  const near = (scan.found ?? []).filter((b) => distance(b, at) <= 32).sort((a, b) => distance(a, at) - distance(b, at));
+  for (const spot of near.slice(0, 4)) {
+    const st = await openStation(rt, ctx, spot);
+    // Somebody else's batch stays where it is.
+    if (!inSlot(st, INPUT) && !inSlot(st, RESULT)) return spot;
+    await rt.body.containerClose();
+  }
+  if (!((await rt.body.itemCounts())[block] ?? 0)) {
+    const busy = near.length > 0 ? `the ${near.length} within 32 blocks are in use` : "none within 32 blocks";
+    throw new JobFailure(`this step needs a ${shortId(block)}: ${busy} and none in the inventory${block === "minecraft:furnace" ? " (craft one from 8 cobblestone)" : ""}`);
+  }
+  const placed = await placeNextToPlayer(rt, ctx, block);
+  await openStation(rt, ctx, placed);
+  return placed;
+}
+
+async function runSmeltStep(rt: AgentRuntime, ctx: JobContext, step: PlanStep, keep: Record<string, number>): Promise<void> {
+  const { block, seconds } = STATIONS[step.recipe.type]!;
+  const id = step.output.id;
+  const guard = new Guard(rt, ctx);
+  for (const [input, total] of Object.entries(step.inputs)) {
+    for (let done = 0; done < total; ) {
+      const batch = Math.min(64, total - done);
+      const fuel = chooseFuel(await rt.body.itemCounts(), { ...keep, [input]: (keep[input] ?? 0) + total - done }, batch);
+      if (!fuel) throw new JobFailure(`no fuel to spare for ${batch} ${shortId(input)}: get ${Math.ceil(batch / 8)} coal or charcoal`);
+      const station = await freeStation(rt, ctx, block);
+      await loadSlot(rt, fuel.id, fuel.count, FUEL);
+      await loadSlot(rt, input, batch, INPUT);
+      ctx.log(`put ${batch} ${shortId(input)} and ${fuel.count} ${shortId(fuel.id)} into the ${shortId(block)} @ ${fmtPos(station)}`);
+
+      let taken = 0;
+      let stalls = 0;
+      while (taken < batch) {
+        // Wait beside it with the menu closed, so the reflexes can act.
+        await rt.body.containerClose();
+        const until = Date.now() + (batch - taken) * seconds * 1000 + 1000;
+        while (Date.now() < until) {
+          ctx.progress(`smelting ${shortId(id)}: ${done + taken}/${total}, about ${Math.ceil((until - Date.now()) / 1000)} s left`);
+          await ctx.sleep(Math.min(500, Math.max(50, until - Date.now())));
+          await guard.check();
+        }
+        const st = await openStation(rt, ctx, station);
+        const result = inSlot(st, RESULT);
+        if (result) {
+          await rt.body.containerClick(RESULT, "quick_move");
+          taken += result.count / step.recipe.result.count;
+          stalls = 0;
+        } else if (++stalls >= 2) {
+          if (inSlot(st, INPUT)) await rt.body.containerClick(INPUT, "quick_move");
+          throw new JobFailure(`the ${shortId(block)} at ${fmtPos(station)} stopped after ${taken}/${batch} ${shortId(id)}`);
+        }
+      }
+      await rt.body.containerClose();
+      done += batch;
+    }
+  }
+  ctx.log(`smelted ${shortId(id)} ×${step.output.count}`);
+}
+
 export interface CraftOptions {
   item: string;
   count: number;
 }
 
-/** Craft `count` × `item`, including intermediate products, using recipe-book placement. */
+/** Make `count` × `item`, including intermediate products: the recipe book for crafting, a furnace for smelting. */
 export async function craft(rt: AgentRuntime, ctx: JobContext, opts: CraftOptions): Promise<string> {
   const item = fullId(opts.item);
   // Fresh recipes every run: collecting items unlocks recipes while the game is running.
@@ -674,18 +831,23 @@ export async function craft(rt: AgentRuntime, ctx: JobContext, opts: CraftOption
   await collectRecipes(item, fetch, cache);
   const recipesFor = (id: string) => cache.get(id) ?? [];
   const inventory = await rt.body.itemCounts();
-  const p = plan(item, opts.count, inventory, recipesFor, { knownOnly: true });
+  let p = plan(item, opts.count, inventory, recipesFor, { knownOnly: true });
+  if (p.locked.length > 0 && Object.keys(p.gather).length > 0) {
+    // Making the first parts unlocks the rest (planks → sticks → tools): plan with every recipe, and
+    // look again before each step.
+    p = plan(item, opts.count, inventory, recipesFor);
+  }
   let steps = p.steps;
   let shown = formatPlan(p);
 
   // A 3×3 recipe with no crafting table around: make one first from the same materials.
   if (Object.keys(p.gather).length === 0 && p.steps.some((s) => s.needsTable) && !(await tableAvailable(rt))) {
     await collectRecipes(TABLE, fetch, cache);
-    const tablePlan = plan(TABLE, 1, inventory, recipesFor, { knownOnly: true });
+    const tablePlan = plan(TABLE, 1, inventory, recipesFor);
     const rest = { ...inventory };
     for (const [id, n] of Object.entries(tablePlan.uses)) rest[id] = (rest[id] ?? 0) - n;
     for (const [id, n] of Object.entries(tablePlan.leftovers)) rest[id] = (rest[id] ?? 0) + n;
-    const after = plan(item, opts.count, rest, recipesFor, { knownOnly: true });
+    const after = plan(item, opts.count, rest, recipesFor);
     shown = `${formatPlan(tablePlan)}\n${formatPlan(after)}`;
     if (Object.keys(tablePlan.gather).length > 0 || Object.keys(after.gather).length > 0) {
       throw new JobFailure(`missing materials (a crafting table is needed too):\n${shown}`);
@@ -693,7 +855,7 @@ export async function craft(rt: AgentRuntime, ctx: JobContext, opts: CraftOption
     steps = [...tablePlan.steps, ...after.steps];
   }
   if (Object.keys(p.gather).length > 0) throw new JobFailure(`missing materials:\n${shown}`);
-  const manual = steps.find((s) => s.kind !== "craft");
+  const manual = steps.find((s) => s.kind === "other" || (s.kind === "smelt" && !STATIONS[s.recipe.type]));
   if (manual) {
     throw new JobFailure(`the plan needs a ${manual.kind} step for ${shortId(manual.output.id)}, which is not automated yet — do it by hand, then craft again:\n${shown}`);
   }
@@ -705,11 +867,17 @@ export async function craft(rt: AgentRuntime, ctx: JobContext, opts: CraftOption
   try {
     for (const [i, step] of steps.entries()) {
       ctx.progress(`step ${i + 1}/${steps.length}: ${shortId(step.output.id)} ×${step.output.count}`);
+      if (step.kind === "smelt") {
+        if (table) await rt.body.containerClose();
+        table = false;
+        await runSmeltStep(rt, ctx, step, reserved(steps.slice(i + 1)));
+        continue;
+      }
       if (step.needsTable && !table) {
         await openCraftingTable(rt, ctx);
         table = true;
       }
-      await runCraftStep(rt, ctx, step);
+      await runCraftStep(rt, ctx, await unlocked(rt, ctx, step));
     }
   } finally {
     if (table) await rt.body.containerClose().catch(() => undefined);
@@ -765,12 +933,105 @@ export interface BuildOptions {
   minHealth?: number;
 }
 
-/** Stand where `target` is within reach, and not inside it. */
-async function reachFor(rt: AgentRuntime, ctx: JobContext, target: Pos, plan: Compiled, force = false): Promise<boolean> {
+/** Blocks the walker pillars with (the same list as in the mod). */
+const PILLAR_BLOCKS = /:(cobblestone|cobbled_deepslate|dirt|netherrack|andesite|diorite|granite|tuff|blackstone)$/;
+/** A higher pillar than this is a job for a ladder in the plan. */
+const MAX_PILLAR = 24;
+
+/** The one pillar the builder stands on at a time; it is taken down again before walking elsewhere. */
+class Scaffold {
+  /** Column and the height of the ground beside it, while standing on it. */
+  private column?: { x: number; z: number; base: number };
+
+  constructor(
+    private readonly rt: AgentRuntime,
+    private readonly ctx: JobContext,
+    private readonly plan: Compiled,
+    /** Pillar blocks the plan itself still needs. */
+    private readonly reserved: () => number,
+  ) {}
+
+  /** Go up next to `target`, on blocks outside the plan. */
+  async climb(target: Pos): Promise<boolean> {
+    const { rt, plan } = this;
+    const { hotbar } = await rt.body.inventory();
+    const spare = hotbar.filter((i) => PILLAR_BLOCKS.test(i.id)).reduce((n, i) => n + i.count, 0) - this.reserved();
+    if (spare < 1) return false;
+    const self = await rt.body.self();
+    const cells = await probeAll(rt, box({ x: target.x - 3, y: target.y - MAX_PILLAR, z: target.z - 3 }, { x: target.x + 3, y: target.y + 3, z: target.z + 3 }));
+    const at = (x: number, y: number, z: number) => cells.get(posKey({ x, y, z }));
+    const options: { x: number; z: number; base: number; top: number }[] = [];
+    for (let x = target.x - 3; x <= target.x + 3; x++) {
+      for (let z = target.z - 3; z <= target.z + 3; z++) {
+        if (x === target.x && z === target.z) continue;
+        // The lowest place for the feet from which the target is in reach.
+        const top = [-3, -2, -1, 0, 1].map((dy) => target.y + dy).find((y) => distance(eyeOf({ x: x + 0.5, y, z: z + 0.5 }), centerOf(target)) <= REACH - 0.6);
+        if (top === undefined) continue;
+        const clear = (y: number) => at(x, y, z)?.air === true && !plan.byKey.get(keyOf({ x, y, z }))?.want;
+        if (!clear(top) || !clear(top + 1)) continue;
+        let base = top;
+        while (top - base < MAX_PILLAR && clear(base - 1)) base--;
+        const ground = at(x, base - 1, z);
+        if (!ground || ground.air || (ground.height ?? 0) < 0.8 || base === top || top - base > spare) continue;
+        options.push({ x, z, base, top });
+      }
+    }
+    options.sort((a, b) => a.top - a.base - (b.top - b.base) || distance({ x: a.x, y: a.base, z: a.z }, self) - distance({ x: b.x, y: b.base, z: b.z }, self));
+    for (const o of options.slice(0, 6)) {
+      if (!(await this.walk({ x: o.x, y: o.base, z: o.z }, false))) continue;
+      this.column = { x: o.x, z: o.z, base: o.base };
+      if (await this.walk({ x: o.x, y: o.top, z: o.z }, true)) return true;
+      await this.down();
+    }
+    return false;
+  }
+
+  private async walk(to: Pos, allowPillar: boolean): Promise<boolean> {
+    try {
+      await this.rt.body.pathTo(to, { reachRadius: 0.4, timeoutSeconds: 60, allowDig: false, allowPillar });
+    } catch (err) {
+      if (isNotFound(err)) return false;
+      throw err;
+    }
+    await waitNavigation(this.rt, this.ctx, 65_000);
+    const s = await this.rt.body.self();
+    return Math.floor(s.x) === to.x && Math.floor(s.z) === to.z && Math.abs(s.y - to.y) < 0.6;
+  }
+
+  /** Dig the pillar away under the feet, back to the ground. */
+  async down(): Promise<void> {
+    const column = this.column;
+    if (!column) return;
+    this.column = undefined;
+    const { rt, ctx } = this;
+    for (let i = 0; i <= MAX_PILLAR; i++) {
+      ctx.checkpoint();
+      const s = await rt.body.self();
+      if (Math.floor(s.x) !== column.x || Math.floor(s.z) !== column.z) return; // off it already
+      const under = { x: column.x, y: Math.floor(s.y + 0.2) - 1, z: column.z };
+      if (under.y < column.base) return;
+      const [b] = await rt.body.blocks([under], { tool: true });
+      if (!b || b.air || !PILLAR_BLOCKS.test(b.id ?? "")) return;
+      if (b.bestSlot !== undefined && b.bestSlot !== s.selectedSlot) await rt.body.selectHotbar(b.bestSlot);
+      await rt.body.lookAt(centerOf(under));
+      await rt.body.breakBlock(under);
+      const fell = await waitFor(ctx, async () => (await rt.body.self()).y <= under.y + 0.3, 9000, 80);
+      if (!fell) {
+        ctx.log(`left a scaffold pillar @ ${fmtPos(under)}`);
+        return;
+      }
+    }
+  }
+}
+
+/** Stand where `target` is within reach, and not inside it; on a scaffold pillar when there is no other way. */
+async function reachFor(rt: AgentRuntime, ctx: JobContext, target: Pos, plan: Compiled, scaffold: Scaffold, force = false): Promise<boolean> {
   const centre = centerOf(target);
-  const self = await rt.body.self();
+  let self = await rt.body.self();
   const inside = Math.floor(self.x) === target.x && Math.floor(self.z) === target.z && (Math.floor(self.y) === target.y || Math.floor(self.y) + 1 === target.y);
   if (!force && !inside && distance(eyeOf(self), centre) <= REACH - 0.5) return true;
+  await scaffold.down();
+  self = await rt.body.self();
   // A free spot to stand near the target that is not going to be a block of the plan.
   // Feet from 3 below the target (with the floor under them) to 2 above it (with head room).
   const around = await probeAll(rt, box({ x: target.x - 4, y: target.y - 4, z: target.z - 4 }, { x: target.x + 4, y: target.y + 3, z: target.z + 4 }));
@@ -794,15 +1055,16 @@ async function reachFor(rt: AgentRuntime, ctx: JobContext, target: Pos, plan: Co
     }
     if ((await waitNavigation(rt, ctx, 30_000)) === "reached") return true;
   }
+  if (await scaffold.climb(target)) return true;
   ctx.log(`no place to stand within reach of ${fmtPos(target)}`);
   return false;
 }
 
 /** Mine one block like a player (best hotbar tool), waiting until it is gone. */
-async function mineAt(rt: AgentRuntime, ctx: JobContext, pos: Pos, plan: Compiled): Promise<boolean> {
+async function mineAt(rt: AgentRuntime, ctx: JobContext, pos: Pos, plan: Compiled, scaffold: Scaffold): Promise<boolean> {
   const [probe] = await rt.body.blocks([pos], { tool: true });
   if (!probe || !probe.loaded || probe.air) return true;
-  if (!(await reachFor(rt, ctx, pos, plan))) return false;
+  if (!(await reachFor(rt, ctx, pos, plan, scaffold))) return false;
   const self = await rt.body.self();
   if (probe.bestSlot !== undefined && probe.bestSlot !== self.selectedSlot) await rt.body.selectHotbar(probe.bestSlot);
   await rt.body.lookAt(centerOf(pos));
@@ -820,7 +1082,7 @@ async function mineAt(rt: AgentRuntime, ctx: JobContext, pos: Pos, plan: Compile
 const RETRY = "retry";
 
 /** Place one plan cell; "" when it is placed as planned, RETRY, or why it failed. */
-async function placeCell(rt: AgentRuntime, ctx: JobContext, plan: Plan, c: Compiled, cell: Cell, method: "place" | "set"): Promise<string> {
+async function placeCell(rt: AgentRuntime, ctx: JobContext, plan: Plan, c: Compiled, cell: Cell, method: "place" | "set", scaffold: Scaffold): Promise<string> {
   const state = formatState(cell.want!);
   if (method === "set") {
     const r = await rt.body.setBlock(cell, state, plan.dim);
@@ -830,7 +1092,7 @@ async function placeCell(rt: AgentRuntime, ctx: JobContext, plan: Plan, c: Compi
   if (!item) return "no item places it";
   let outcome = "";
   for (let attempt = 0; attempt < 2; attempt++) {
-    if (!(await reachFor(rt, ctx, cell, c, attempt > 0))) return RETRY;
+    if (!(await reachFor(rt, ctx, cell, c, scaffold, attempt > 0))) return RETRY;
     await holdItem(rt, item);
     const r = await rt.body.placeAt(cell, state);
     if (r.result === "NO_SUPPORT") return RETRY; // standing elsewhere does not help
@@ -848,7 +1110,7 @@ export async function buildStructure(rt: AgentRuntime, ctx: JobContext, plan: Pl
   const method = opts.method ?? "place";
   const deadline = Date.now() + (opts.maxSeconds ?? 900) * 1000;
   const c = compilePlan(plan);
-  const self = await vitals(rt, opts.minHealth ?? 6);
+  const self = await vitals(rt, ctx, opts.minHealth ?? 6);
   if (self.dimension !== plan.dim) throw new JobFailure(`the plan is in ${plan.dim}, you are in ${self.dimension}`);
 
   const probes = await probeAll(rt, c.cells);
@@ -876,6 +1138,11 @@ export async function buildStructure(rt: AgentRuntime, ctx: JobContext, plan: Pl
     if (Date.now() > deadline) throw new JobFailure(`time limit reached (${what}); placed ${placed}, cleared ${broke}`);
   };
   const guard = new Guard(rt, ctx);
+  let queue: Cell[] = place;
+  const scaffold = new Scaffold(rt, ctx, c, () => {
+    const need = materials({ ...c, cells: queue });
+    return Object.entries(need).reduce((n, [id, count]) => n + (PILLAR_BLOCKS.test(id) ? count : 0), 0);
+  });
 
   // Clear from the top down: obstructions, wrong blocks and blocks that face the wrong way.
   const byHeight = (a: Cell, b: Cell) => b.y - a.y || distance(a, self) - distance(b, self);
@@ -887,7 +1154,7 @@ export async function buildStructure(rt: AgentRuntime, ctx: JobContext, plan: Pl
       const r = await rt.body.setBlock(cell, "minecraft:air", plan.dim);
       if (r.success || r.state === "minecraft:air") broke++;
       else failures.push(`${fmtPos(cell)}: could not clear (${r.output?.join(" ") ?? "command failed"})`);
-    } else if (await mineAt(rt, ctx, cell, c)) {
+    } else if (await mineAt(rt, ctx, cell, c, scaffold)) {
       broke++;
     } else {
       failures.push(`${fmtPos(cell)}: could not break it`);
@@ -898,15 +1165,15 @@ export async function buildStructure(rt: AgentRuntime, ctx: JobContext, plan: Pl
   // against yet (or no spot to reach it from) is retried after the others, which may give it one: a
   // roof is closed from its edges inward.
   const order = [...place].sort((a, b) => Number(isAttachable(a.want!)) - Number(isAttachable(b.want!)) || a.y - b.y || distance(a, self) - distance(b, self));
-  let queue = order;
+  queue = order;
   for (let pass = 0; queue.length > 0; pass++) {
     const later: Cell[] = [];
     for (const cell of queue) {
       step("placing");
       await guard.check();
-      await vitals(rt, opts.minHealth ?? 6);
+      await vitals(rt, ctx, opts.minHealth ?? 6);
       ctx.progress(`placing ${shortId(formatState(cell.want!))} @ ${fmtPos(cell)} (${placed}/${order.length})`);
-      const outcome = await placeCell(rt, ctx, plan, c, cell, method);
+      const outcome = await placeCell(rt, ctx, plan, c, cell, method, scaffold);
       if (outcome === "") placed++;
       else if (outcome === RETRY) later.push(cell);
       else failures.push(`${fmtPos(cell)} ${shortId(formatState(cell.want!))}: ${outcome}`);
@@ -918,6 +1185,7 @@ export async function buildStructure(rt: AgentRuntime, ctx: JobContext, plan: Pl
     queue = later;
   }
 
+  await scaffold.down();
   const { text } = await verifyPlan(rt, plan, c);
   const head = `${method === "set" ? "wrote" : "placed"} ${placed}/${order.length} · cleared ${broke}/${clear.length}`;
   const failed = failures.length ? [`failed (${failures.length}): ${failures.slice(0, 12).join(" · ")}${failures.length > 12 ? ` +${failures.length - 12} more` : ""}`] : [];
