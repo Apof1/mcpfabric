@@ -84,7 +84,7 @@ that need them. It reads `perception.entities` and `perception.scan`, so it need
 ## Jobs
 
 `travel_to`, `explore`, `collect_blocks`, `craft_item`, `build_structure`, `fight_mobs`, `follow_entity`,
-`sleep_in_bed`, `eat_food`, `equip_armor`, `recover_items`, `store_items`, `fetch_item`, `tend_farm`,
+`sleep_in_bed`, `eat_food`, `equip_armor`, `stand_guard`, `recover_items`, `store_items`, `fetch_item`, `tend_farm`,
 `breed_animals`, `mine_tunnel` and `do_steps` start background jobs and return at once.
 You can also pass `waitSeconds` to block for a while. Follow a job with `job_status`, which
 long-polls, and stop it with `job_cancel`. Only one job runs at a time, because there is one body.
@@ -101,6 +101,8 @@ Jobs look after the body, the kind of "modes" Mindcraft runs underneath the lang
   attack strength with the best sword or axe and steps back in between, then goes on with its work. Endermen,
   zombified piglins, piglins and spiders are only hit back. Without the reflex, mobs keep pushing the
   bot back until navigation gives up.
+- **Archers** (skeletons, strays, pillagers...) that hit the player or come close are run down; with little
+  health left the job gets away from them instead.
 - **Creepers** are fought from the edge of their fuse range: the job lets one come, hits it, backs off
   beyond 7 blocks (which puts the fuse out) and repeats. It then goes on where it was.
 
@@ -135,6 +137,8 @@ Jobs look after the body, the kind of "modes" Mindcraft runs underneath the lang
 - **sleep_in_bed**: uses a bed within 48 blocks, or places one from the inventory and takes it along
   again. It clears monsters around the bed first and refuses outside the overworld, where beds explode.
 - **eat_food**, **equip_armor**: eat until full; wear the best armor and a shield.
+- **stand_guard**: stays at a spot, eats and fights what comes. Nothing defends the player while no job
+  runs, so use it while waiting or listening.
 - **recover_items**: after a death, respawns, walks back to where the player died (the game remembers
   the place), picks everything up and dresses again. The death is remembered on the map.
 - **store_items**, **fetch_item**: put away what is not needed on the way into the chests and barrels

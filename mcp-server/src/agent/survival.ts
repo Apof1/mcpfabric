@@ -126,8 +126,9 @@ export async function vitals(rt: AgentRuntime, ctx: JobContext, minHealth: numbe
   const enough = Math.min(minHealth + 6, s.maxHealth);
   const deadline = Date.now() + 60_000;
   let rested = false;
-  while (s.health < enough && s.food >= REGEN_FOOD && Date.now() < deadline) {
-    if ((await hostiles(rt, 12)).length > 0) break;
+  while (s.health > 0 && s.health < enough && s.food >= REGEN_FOOD && Date.now() < deadline) {
+    // Archers shoot from 16 blocks.
+    if ((await hostiles(rt, 20)).some((m) => m.distance <= 12 || ARCHER.test(m.type))) break;
     if (!rested) ctx.log(`resting: health ${s.health.toFixed(0)}/${s.maxHealth.toFixed(0)}`);
     rested = true;
     ctx.progress(`resting until health ${enough.toFixed(0)} (${s.health.toFixed(0)} now)`);
@@ -201,6 +202,9 @@ export const MELEE = 3.2;
 
 /** Counted as hostile by the game, but they leave a player alone who leaves them alone. */
 export const NEUTRAL = /:(enderman|zombified_piglin|piglin|spider|cave_spider)$/;
+/** Shoot from a distance; answered when they hit. */
+const ARCHER = /:(skeleton|stray|bogged|parched|pillager)$/;
+const ARCHER_RANGE = 16;
 const isCreeper = (e: NearbyEntity) => /:creeper$/.test(e.type);
 /** A creeper lights its fuse within 3 blocks; it goes out when the target is more than 7 away. */
 const CREEPER_NEAR = 6.5;
@@ -227,6 +231,7 @@ export class Guard {
   private lastLook = 0;
   private readyAt = 0;
   private health?: number;
+  private archerAgainAt = 0;
 
   constructor(
     private readonly rt: AgentRuntime,
@@ -238,8 +243,9 @@ export class Guard {
     const now = Date.now();
     if (now - this.lastLook < 250) return undefined;
     this.lastLook = now;
-    const mobs = await hostiles(this.rt, 8);
+    const mobs = await hostiles(this.rt, ARCHER_RANGE);
     if (await this.avoidCreeper(mobs)) return "moved";
+    if (await this.answerArcher(mobs)) return "moved";
     if (now < this.readyAt) return undefined;
     const close = mobs.filter((m) => m.distance <= MELEE);
     if (close.length === 0) return undefined;
@@ -292,6 +298,72 @@ export class Guard {
       if (weapon && weapon.slot !== inv.selectedSlot) await rt.body.selectHotbar(inv.selectedSlot).catch(() => undefined);
     }
     if (hits > 0) ctx.log(`fought ${shortId(first.type)} @ ${fmtPos(first)}: ${hits} hit${hits === 1 ? "" : "s"}`);
+  }
+
+  /** Shot at from afar: run the archer down, or get away from it when hurt. Returns whether it did anything. */
+  private async answerArcher(mobs: NearbyEntity[]): Promise<boolean> {
+    const archer = mobs.find((m) => ARCHER.test(m.type) && m.distance > MELEE);
+    if (!archer) return false;
+    const { health } = await this.rt.body.self();
+    const shot = this.health !== undefined && health < this.health;
+    this.health = health;
+    // One this close will shoot any moment: the first strike is worth an arrow or two.
+    if (!(shot || (archer.distance <= 8 && health > 12)) || Date.now() < this.archerAgainAt) return false;
+    const { rt, ctx } = this;
+    const brave = health > 8;
+    ctx.log(`${shot ? "shot at by a" : "close to a"} ${shortId(archer.type)} @ ${fmtPos(archer)}: ${brave ? "going for it" : "getting away"}`);
+    await rt.body.navStop();
+    await rt.body.stopBreaking().catch(() => undefined);
+    const inv = await rt.body.inventory();
+    const weapon = bestWeapon(inv);
+    if (weapon) await rt.body.selectHotbar(weapon.slot);
+    const deadline = Date.now() + 20_000;
+    let goal: Pos | undefined;
+    try {
+      while (Date.now() < deadline) {
+        ctx.checkpoint();
+        const [around, self] = await Promise.all([hostiles(rt, 24), rt.body.self()]);
+        if (self.health <= 0) return true;
+        const foe = around.find((m) => m.uuid === archer.uuid);
+        if (!foe) {
+          ctx.log(`the ${shortId(archer.type)} is gone`);
+          break;
+        }
+        if (await this.avoidCreeper(around)) break;
+        if (!brave || self.health <= 6) {
+          if (foe.distance > ARCHER_RANGE || !(await flee(rt, self, foe))) break;
+          while ((await rt.body.navStatus()).active) await ctx.sleep(150);
+          continue;
+        }
+        if (foe.distance <= MELEE) {
+          await rt.body.lookAt({ x: foe.x, y: foe.y + 1, z: foe.z });
+          if (this.ready) {
+            this.readyAt = Date.now() + cooldownMs(weapon ?? inHand(inv));
+            await rt.body.attack(foe.uuid).catch(() => undefined);
+          }
+          // Stay on it: archers back away to shoot again.
+          await rt.body.setInput({ forward: foe.distance > 1.8 });
+          goal = undefined;
+        } else if (!goal || distance(goal, foe) > 1.5 || !(await rt.body.navStatus()).active) {
+          await rt.body.stopMoving();
+          try {
+            await rt.body.pathTo({ x: Math.floor(foe.x), y: Math.floor(foe.y + 0.2), z: Math.floor(foe.z) }, { reachRadius: 1.5, sprint: true, timeoutSeconds: 10, allowDig: false, allowPillar: false });
+            goal = { x: foe.x, y: foe.y, z: foe.z };
+          } catch (err) {
+            if (!(err instanceof BridgeError) || err.code !== "not_found") throw err;
+            await flee(rt, self, foe); // out of its reach instead
+            this.archerAgainAt = Date.now() + 5000;
+            break;
+          }
+        }
+        await ctx.sleep(80);
+      }
+    } finally {
+      await rt.body.stopMoving().catch(() => undefined);
+      if (weapon && weapon.slot !== inv.selectedSlot) await rt.body.selectHotbar(inv.selectedSlot).catch(() => undefined);
+    }
+    this.health = (await rt.body.self()).health;
+    return true;
   }
 
   /** Deal with a creeper among `mobs` that is too close; returns whether there was one. */

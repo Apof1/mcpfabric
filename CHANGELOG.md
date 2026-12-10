@@ -7,11 +7,8 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Added
-- Minecraft 26.4 support. Fabric only; needs Fabric Loader 0.20.1 or newer.
-- Turkish translation. The in-game messages (pause and resume, approvals, recorder) now come from the
-  language files, so they can be translated like the key names. Fabric and NeoForge.
-- New jobs around the base: `recover_items`, `store_items`, `fetch_item`, `tend_farm`, `breed_animals` and
-  `mine_tunnel`.
+- New jobs around the base: `recover_items`, `store_items`, `fetch_item`, `tend_farm`, `breed_animals`,
+  `mine_tunnel` and `stand_guard`.
 - `listen_to_player`: wait for the player to write to the AI in the game chat, with any MCP client.
 - `build_structure` builds what it cannot reach from the ground from a pillar, which it removes again.
 - `get_self` reports `lastDeath`, and nearby entities whether they are a `baby`. Fabric and NeoForge.

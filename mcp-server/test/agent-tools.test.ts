@@ -235,6 +235,15 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     assert.equal(world.slots.get(20)?.id, "minecraft:leather_boots", "the old boots are kept");
     assert.match(await tool("equip_armor", { waitSeconds: 10 }), /nothing better to put on/);
   },
+  stand_guard: async ({ world, tool }) => {
+    world.give("minecraft:iron_sword", 1, 3).give("minecraft:bread", 2, 4);
+    world.player.food = 10;
+    const job = tool("stand_guard", { seconds: 9, waitSeconds: 30 });
+    setTimeout(() => world.mobs.push({ uuid: "z", type: "minecraft:zombie", x: 2, y: 64, z: 1, health: 10 }), 3500);
+    assert.match(await job, /\[done\][\s\S]*guard duty over after 1 fight/);
+    assert.equal(world.mobs.length, 0);
+    assert.equal(world.player.food, 15, "it ate first");
+  },
   recover_items: async ({ world, rt, tool }) => {
     assert.match(await tool("recover_items", { waitSeconds: 20 }), /\[failed\][\s\S]*does not know where you died/);
     world.lastDeath = { x: 12, y: 64, z: 5, dimension: "minecraft:overworld" };

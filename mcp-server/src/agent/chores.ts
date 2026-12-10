@@ -363,3 +363,32 @@ export async function recoverItems(rt: AgentRuntime, ctx: JobContext): Promise<s
   const left = (await rt.body.entities(12, ["item"])).length;
   return `recovered ${fmtItems(gained, 60)} @ ${fmtPos(death)}${left > 0 ? `; ${left} drop${left === 1 ? " is" : "s are"} still there` : ""}`;
 }
+
+// ----- guard duty -------------------------------------------------------------------------------
+
+/** Stay at a spot, eat, and fight what comes: nobody defends the player while no job runs. */
+export async function standGuard(rt: AgentRuntime, ctx: JobContext, opts: { seconds?: number } = {}): Promise<string> {
+  const until = Date.now() + (opts.seconds ?? 600) * 1000;
+  const post = floorPos(await vitals(rt, ctx, 4));
+  const guard = new Guard(rt, ctx);
+  await equipBest(rt, ctx);
+  await readyTools(rt);
+  let fights = 0;
+  let checkedAt = Date.now();
+  while (Date.now() < until) {
+    ctx.checkpoint();
+    ctx.progress(`on guard @ ${fmtPos(post)}, ${Math.ceil((until - Date.now()) / 1000)} s left, ${fights} fight${fights === 1 ? "" : "s"}`);
+    if ((await guard.check()) === "moved") fights++;
+    else if (Date.now() - checkedAt > 5000) {
+      const self = await vitals(rt, ctx, 4);
+      checkedAt = Date.now();
+      if (distance(self, centerOf(post)) > 3) {
+        await travel(rt, ctx, post, { reach: 1, allowDig: false, allowPillar: false }).catch((err: unknown) => {
+          if (!(err instanceof JobFailure)) throw err;
+        });
+      }
+    }
+    await ctx.sleep(250);
+  }
+  return `guard duty over after ${fights} fight${fights === 1 ? "" : "s"}`;
+}

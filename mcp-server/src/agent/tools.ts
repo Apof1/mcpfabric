@@ -32,7 +32,7 @@ import { listen, type Hearing } from "./listen.js";
 import { formatMemory, MEMORY_KINDS, MEMORY_STATUSES, SentLedger, type Memory, type MemoryKind } from "./memory.js";
 import { mineTunnel } from "./mining.js";
 import { formatObserveReport } from "./observe.js";
-import { equipBest, fight, follow, recoverItems, sleepTillMorning } from "./chores.js";
+import { equipBest, fight, follow, recoverItems, sleepTillMorning, standGuard } from "./chores.js";
 import { parseSchematic, planToSchematic, readSchematicFile, schematicsDir, schematicToPlan, shownPath, writeSchematic, writeSchematicFile } from "./schematic.js";
 import { collectRecipes, formatPlan, plan } from "./planner.js";
 import type { AgentRuntime } from "./runtime.js";
@@ -949,6 +949,15 @@ export const AGENT_TOOLS: AgentToolDef[] = [
         return changed.length > 0 ? `put on ${changed.join(", ")}` : "nothing better to put on";
       },
     }),
+  }),
+  jobTool({
+    name: "stand_guard",
+    title: "Stay and defend yourself (job)",
+    description:
+      "Background job: stay where you are, eat when hungry and fight what comes. Nothing defends the player while no job runs, so start this before waiting, thinking for long or listening to the player outside a safe room; job_cancel ends it.",
+    inputSchema: { seconds: z.number().int().min(5).max(1800).optional().default(600) },
+    annotations: WRITE,
+    job: async (rt, args) => ({ kind: "guard", summary: `for ${args.seconds} s`, run: (ctx) => standGuard(rt, ctx, { seconds: args.seconds }) }),
   }),
   jobTool({
     name: "recover_items",
