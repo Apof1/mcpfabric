@@ -35,7 +35,7 @@ neoForge {
 	enable {
 		version = project.neoforge_version
 		// Build against binary-patched Minecraft instead of decompiling + recompiling it: much faster
-		// and far lighter on memory (13 nodes). Pass -Pneoforge_recompile=true to get Minecraft
+		// and far lighter on memory (14 nodes). Pass -Pneoforge_recompile=true to get Minecraft
 		// sources for debugging a NeoForge node in the IDE.
 		disableRecompilation = !(project.findProperty('neoforge_recompile')?.toString()?.toBoolean() ?: false)
 	}
