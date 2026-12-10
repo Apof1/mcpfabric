@@ -36,6 +36,9 @@ const REMEDY_HEALTH = 8;
 const HUNGRY = 14;
 const REGEN_FOOD = 18;
 
+/** Is it something the bot would eat? */
+export const isFood = (id: string): boolean => shortId(id) in FOOD || REMEDIES.includes(shortId(id));
+
 const allItems = (inv: Inventory): InvItem[] => [...inv.hotbar, ...inv.main];
 
 /** What to eat now: the most filling food that is not wasted, else the smallest one. */
@@ -111,6 +114,7 @@ const mortal = (s: SelfState) => s.gameMode === "survival" || s.gameMode === "ad
  */
 export async function vitals(rt: AgentRuntime, ctx: JobContext, minHealth: number): Promise<SelfState> {
   let s = await rt.body.self();
+  if (s.health <= 0) throw new JobFailure("you died; recover_items respawns and fetches what you dropped");
   if (!mortal(s)) return s;
   const wantsFood = () => s.food <= HUNGRY || (s.health <= s.maxHealth - 4 && s.food < REGEN_FOOD);
   for (let bites = 0; bites < 6 && wantsFood(); bites++) {
@@ -122,8 +126,9 @@ export async function vitals(rt: AgentRuntime, ctx: JobContext, minHealth: numbe
   const enough = Math.min(minHealth + 6, s.maxHealth);
   const deadline = Date.now() + 60_000;
   let rested = false;
-  while (s.health < enough && s.food >= REGEN_FOOD && Date.now() < deadline) {
-    if ((await hostiles(rt, 12)).length > 0) break;
+  while (s.health > 0 && s.health < enough && s.food >= REGEN_FOOD && Date.now() < deadline) {
+    // Archers shoot from 16 blocks.
+    if ((await hostiles(rt, 20)).some((m) => m.distance <= 12 || ARCHER.test(m.type))) break;
     if (!rested) ctx.log(`resting: health ${s.health.toFixed(0)}/${s.maxHealth.toFixed(0)}`);
     rested = true;
     ctx.progress(`resting until health ${enough.toFixed(0)} (${s.health.toFixed(0)} now)`);
@@ -131,6 +136,7 @@ export async function vitals(rt: AgentRuntime, ctx: JobContext, minHealth: numbe
     if (s.food < REGEN_FOOD + 1) await eatOnce(rt, ctx);
     s = await rt.body.self();
   }
+  if (s.health <= 0) throw new JobFailure("you died; recover_items respawns and fetches what you dropped");
   if (s.health <= minHealth) {
     throw new JobFailure(
       `stopped for safety: health ${s.health.toFixed(0)}/${s.maxHealth.toFixed(0)} (limit ${minHealth}), food ${s.food}/20 — retreat, eat or heal first`,
@@ -149,6 +155,32 @@ export function weaponScore(id: string): number {
   if (!m) return 0;
   const tier = TIER[m[1]!] ?? 0;
   return tier === 0 ? 0 : tier * 2 + (m[2] === "sword" ? 1 : 0);
+}
+
+const TOOL = /^minecraft:([a-z]+)_(sword|pickaxe|axe|shovel)$/;
+/** How good a tool is among its kind: the material, and nothing at all when it is about to break. */
+function toolScore(i: InvItem): number {
+  const tier = TIER[TOOL.exec(i.id)?.[1] ?? ""] ?? 0;
+  return i.maxDamage && i.maxDamage - (i.damage ?? 0) <= 5 ? tier / 100 : tier;
+}
+
+/**
+ * Bring the best sword, pickaxe, axe and shovel of the bag into the hotbar, the only place tools are
+ * picked from. They trade places with the worse tool of their kind, else with an empty slot or
+ * something that is not used from there.
+ */
+export async function readyTools(rt: AgentRuntime): Promise<void> {
+  for (const kind of ["sword", "pickaxe", "axe", "shovel"]) {
+    const inv = await rt.body.inventory();
+    const ofKind = (i: InvItem) => TOOL.exec(i.id)?.[2] === kind;
+    const better = inv.main.filter(ofKind).sort((a, b) => toolScore(b) - toolScore(a))[0];
+    const here = inv.hotbar.filter(ofKind).sort((a, b) => toolScore(b) - toolScore(a));
+    if (!better || (here[0] && toolScore(here[0]) >= toolScore(better))) continue;
+    const empty = Array.from({ length: 9 }, (_, i) => i).find((i) => !inv.hotbar.some((s) => s.slot === i));
+    const idle = inv.hotbar.filter((i) => !i.maxDamage && !isFood(i.id) && !/:(torch|\w+_bucket|cobblestone|dirt)$/.test(i.id))[0];
+    const slot = here.at(-1)?.slot ?? empty ?? idle?.slot;
+    if (slot !== undefined) await rt.body.swapSlots(better.slot, slot);
+  }
 }
 
 /** Best weapon in the hotbar, or undefined with none. */
@@ -170,6 +202,9 @@ export const MELEE = 3.2;
 
 /** Counted as hostile by the game, but they leave a player alone who leaves them alone. */
 export const NEUTRAL = /:(enderman|zombified_piglin|piglin|spider|cave_spider)$/;
+/** Shoot from a distance; answered when they hit. */
+const ARCHER = /:(skeleton|stray|bogged|parched|pillager)$/;
+const ARCHER_RANGE = 16;
 const isCreeper = (e: NearbyEntity) => /:creeper$/.test(e.type);
 /** A creeper lights its fuse within 3 blocks; it goes out when the target is more than 7 away. */
 const CREEPER_NEAR = 6.5;
@@ -185,8 +220,8 @@ async function hostiles(rt: AgentRuntime, radius: number): Promise<NearbyEntity[
   }
 }
 
-/** What the guard did: hit a mob, or left its spot because of a creeper (navigation and mining were stopped). */
-export type GuardAction = "hit" | "moved" | undefined;
+/** "moved": the guard fought or backed off. Navigation and mining were stopped, and the bot may stand elsewhere. */
+export type GuardAction = "moved" | undefined;
 
 /**
  * Self-defence reflex for jobs: hit hostile mobs in melee range with the best weapon of the hotbar,
@@ -196,6 +231,7 @@ export class Guard {
   private lastLook = 0;
   private readyAt = 0;
   private health?: number;
+  private archerAgainAt = 0;
 
   constructor(
     private readonly rt: AgentRuntime,
@@ -207,8 +243,9 @@ export class Guard {
     const now = Date.now();
     if (now - this.lastLook < 250) return undefined;
     this.lastLook = now;
-    const mobs = await hostiles(this.rt, 8);
+    const mobs = await hostiles(this.rt, ARCHER_RANGE);
     if (await this.avoidCreeper(mobs)) return "moved";
+    if (await this.answerArcher(mobs)) return "moved";
     if (now < this.readyAt) return undefined;
     const close = mobs.filter((m) => m.distance <= MELEE);
     if (close.length === 0) return undefined;
@@ -220,9 +257,113 @@ export class Guard {
       this.health = health;
       if (!target) return undefined;
     }
-    if (!(await this.strike(target))) return undefined;
-    this.ctx.log(`hit ${shortId(target.type)} @ ${fmtPos(target)}`);
-    return "hit";
+    await this.duel(target);
+    return "moved";
+  }
+
+  /** Stop for a melee fight: hit at full strength and step back in between, until nothing hostile is close. */
+  private async duel(first: NearbyEntity): Promise<void> {
+    const { rt, ctx } = this;
+    await rt.body.navStop();
+    await rt.body.stopBreaking().catch(() => undefined);
+    const inv = await rt.body.inventory();
+    const weapon = bestWeapon(inv);
+    if (weapon && weapon.slot !== inv.selectedSlot) {
+      await rt.body.selectHotbar(weapon.slot);
+      this.readyAt = Math.max(this.readyAt, Date.now() + cooldownMs(weapon));
+    }
+    const deadline = Date.now() + 20_000;
+    let hits = 0;
+    let quietSince = Date.now();
+    try {
+      while (Date.now() < deadline) {
+        ctx.checkpoint();
+        const [mobs, self] = await Promise.all([hostiles(rt, 8), rt.body.self()]);
+        if (self.health <= 0) return;
+        if (await this.avoidCreeper(mobs)) break;
+        const foe = mobs.find((m) => m.distance <= 5 && (m.uuid === first.uuid || !NEUTRAL.test(m.type)));
+        if (!foe) break;
+        if (foe.distance <= MELEE) quietSince = Date.now();
+        else if (Date.now() - quietSince > 2500) break; // it keeps its distance
+        const tooClose = foe.distance < 2.4 && !this.ready && (await clearBehind(rt, self, foe));
+        await Promise.all([rt.body.lookAt({ x: foe.x, y: foe.y + 1, z: foe.z }), rt.body.setInput({ forward: false, back: tooClose })]);
+        if (foe.distance <= MELEE && this.ready) {
+          this.readyAt = Date.now() + cooldownMs(weapon ?? inHand(inv));
+          if ((await rt.body.attack(foe.uuid).catch(() => ({ ok: false }))).ok !== false) hits++;
+        }
+        await ctx.sleep(50);
+      }
+    } finally {
+      await rt.body.stopMoving().catch(() => undefined);
+      if (weapon && weapon.slot !== inv.selectedSlot) await rt.body.selectHotbar(inv.selectedSlot).catch(() => undefined);
+    }
+    if (hits > 0) ctx.log(`fought ${shortId(first.type)} @ ${fmtPos(first)}: ${hits} hit${hits === 1 ? "" : "s"}`);
+  }
+
+  /** Shot at from afar: run the archer down, or get away from it when hurt. Returns whether it did anything. */
+  private async answerArcher(mobs: NearbyEntity[]): Promise<boolean> {
+    const archer = mobs.find((m) => ARCHER.test(m.type) && m.distance > MELEE);
+    if (!archer) return false;
+    const { health } = await this.rt.body.self();
+    const shot = this.health !== undefined && health < this.health;
+    this.health = health;
+    // One this close will shoot any moment: the first strike is worth an arrow or two.
+    if (!(shot || (archer.distance <= 8 && health > 12)) || Date.now() < this.archerAgainAt) return false;
+    const { rt, ctx } = this;
+    const brave = health > 8;
+    ctx.log(`${shot ? "shot at by a" : "close to a"} ${shortId(archer.type)} @ ${fmtPos(archer)}: ${brave ? "going for it" : "getting away"}`);
+    await rt.body.navStop();
+    await rt.body.stopBreaking().catch(() => undefined);
+    const inv = await rt.body.inventory();
+    const weapon = bestWeapon(inv);
+    if (weapon) await rt.body.selectHotbar(weapon.slot);
+    const deadline = Date.now() + 20_000;
+    let goal: Pos | undefined;
+    try {
+      while (Date.now() < deadline) {
+        ctx.checkpoint();
+        const [around, self] = await Promise.all([hostiles(rt, 24), rt.body.self()]);
+        if (self.health <= 0) return true;
+        const foe = around.find((m) => m.uuid === archer.uuid);
+        if (!foe) {
+          ctx.log(`the ${shortId(archer.type)} is gone`);
+          break;
+        }
+        if (await this.avoidCreeper(around)) break;
+        if (!brave || self.health <= 6) {
+          if (foe.distance > ARCHER_RANGE || !(await flee(rt, self, foe))) break;
+          while ((await rt.body.navStatus()).active) await ctx.sleep(150);
+          continue;
+        }
+        if (foe.distance <= MELEE) {
+          await rt.body.lookAt({ x: foe.x, y: foe.y + 1, z: foe.z });
+          if (this.ready) {
+            this.readyAt = Date.now() + cooldownMs(weapon ?? inHand(inv));
+            await rt.body.attack(foe.uuid).catch(() => undefined);
+          }
+          // Stay on it: archers back away to shoot again.
+          await rt.body.setInput({ forward: foe.distance > 1.8 });
+          goal = undefined;
+        } else if (!goal || distance(goal, foe) > 1.5 || !(await rt.body.navStatus()).active) {
+          await rt.body.stopMoving();
+          try {
+            await rt.body.pathTo({ x: Math.floor(foe.x), y: Math.floor(foe.y + 0.2), z: Math.floor(foe.z) }, { reachRadius: 1.5, sprint: true, timeoutSeconds: 10, allowDig: false, allowPillar: false });
+            goal = { x: foe.x, y: foe.y, z: foe.z };
+          } catch (err) {
+            if (!(err instanceof BridgeError) || err.code !== "not_found") throw err;
+            await flee(rt, self, foe); // out of its reach instead
+            this.archerAgainAt = Date.now() + 5000;
+            break;
+          }
+        }
+        await ctx.sleep(80);
+      }
+    } finally {
+      await rt.body.stopMoving().catch(() => undefined);
+      if (weapon && weapon.slot !== inv.selectedSlot) await rt.body.selectHotbar(inv.selectedSlot).catch(() => undefined);
+    }
+    this.health = (await rt.body.self()).health;
+    return true;
   }
 
   /** Deal with a creeper among `mobs` that is too close; returns whether there was one. */
@@ -252,7 +393,8 @@ export class Guard {
       if ((await this.rt.body.attack(target.uuid)).ok === false) return false; // out of reach
     } catch (err) {
       if (this.ctx.signal.aborted) throw err;
-      return false;
+      // One hit was enough: it is gone before its health could be read back.
+      return err instanceof BridgeError && err.code === "not_found";
     } finally {
       if (swap) await this.rt.body.selectHotbar(inv.selectedSlot).catch(() => undefined);
     }
@@ -356,7 +498,7 @@ async function clearSteps(rt: AgentRuntime, self: Pos, dir: { x: number; z: numb
   for (const d of [0.8, 1.6, 2.4]) {
     const x = Math.floor(self.x + dir.x * d);
     const z = Math.floor(self.z + dir.z * d);
-    for (const dy of [0, 1, -1]) cells.push({ x, y: Math.floor(self.y + 0.01) + dy, z });
+    for (const dy of [0, 1, -1]) cells.push({ x, y: Math.floor(self.y + 0.2) + dy, z });
   }
   const probes = await rt.body.blocks(cells);
   const open = (i: number) => {
