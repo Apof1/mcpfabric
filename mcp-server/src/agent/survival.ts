@@ -123,19 +123,41 @@ export async function vitals(rt: AgentRuntime, ctx: JobContext, minHealth: numbe
   }
   if (s.health > minHealth) return s;
 
-  const enough = Math.min(minHealth + 6, s.maxHealth);
-  const deadline = Date.now() + 60_000;
+  // With monsters about there is no rest in the open: dig in and close the hole.
+  const guard = new Guard(rt, ctx);
+  let hidden = false;
+  if (s.food >= REGEN_FOOD && (await threatened(rt))) {
+    // Digging takes a few seconds: whoever is nearly here would fall in with us. Too hurt to fight,
+    // but a sprinting player is faster than almost anything.
+    // Spiders are as fast, and weak enough to be fought; arrows are faster still: then only the hole helps.
+    for (let i = 0; i < 60; i++) {
+      const close = await hostiles(rt, HEAD_START);
+      if (!close[0] || !SPIDER.test(close[0].type)) break;
+      await guard.fight(close[0]);
+    }
+    await outrun(rt, ctx);
+    s = await rt.body.self();
+    if (s.health > 0) hidden = await digIn(rt, ctx, s);
+    s = await rt.body.self();
+  }
+  // Safe in the hole, it pays to come out strong.
+  const enough = Math.min(hidden ? s.maxHealth - 2 : minHealth + 6, s.maxHealth);
+  const deadline = Date.now() + (hidden ? 180_000 : 60_000);
   let rested = false;
   while (s.health > 0 && s.health < enough && s.food >= REGEN_FOOD && Date.now() < deadline) {
-    // Archers shoot from 16 blocks.
-    if ((await hostiles(rt, 20)).some((m) => m.distance <= 12 || ARCHER.test(m.type))) break;
+    if (!hidden && (await threatened(rt))) break;
     if (!rested) ctx.log(`resting: health ${s.health.toFixed(0)}/${s.maxHealth.toFixed(0)}`);
     rested = true;
     ctx.progress(`resting until health ${enough.toFixed(0)} (${s.health.toFixed(0)} now)`);
-    await ctx.sleep(1000);
+    // Something may have got in, or found us in the open.
+    for (let i = 0; i < 4; i++) {
+      if ((await guard.check()) === "moved") hidden = false;
+      await ctx.sleep(250);
+    }
     if (s.food < REGEN_FOOD + 1) await eatOnce(rt, ctx);
     s = await rt.body.self();
   }
+  if (rested) ctx.log(`rested: health ${s.health.toFixed(0)}/${s.maxHealth.toFixed(0)}`);
   if (s.health <= 0) throw new JobFailure("you died; recover_items respawns and fetches what you dropped");
   if (s.health <= minHealth) {
     throw new JobFailure(
@@ -143,6 +165,87 @@ export async function vitals(rt: AgentRuntime, ctx: JobContext, minHealth: numbe
     );
   }
   return s;
+}
+
+/** Anything around that would not let the player rest; archers shoot from 16 blocks. */
+const threatened = async (rt: AgentRuntime): Promise<boolean> => (await hostiles(rt, 20)).some((m) => m.distance <= 12 || ARCHER.test(m.type));
+
+/** A monster this far away arrives after the hole is closed. */
+const HEAD_START = 11;
+
+/** Run from the nearest monster until none is that close (or 20 s have passed). */
+async function outrun(rt: AgentRuntime, ctx: JobContext): Promise<void> {
+  const until = Date.now() + 20_000;
+  let from: NearbyEntity | undefined;
+  while (Date.now() < until) {
+    ctx.checkpoint();
+    const [mobs, self] = await Promise.all([hostiles(rt, HEAD_START), rt.body.self()]);
+    const nearest = mobs.find((m) => !ARCHER.test(m.type));
+    if (!nearest || self.health <= 0) break;
+    const running = (await rt.body.navStatus()).active;
+    // Turn when another one is in the way now.
+    if (!running || (from && nearest.uuid !== from.uuid && nearest.distance < 5)) {
+      if (!from) ctx.log(`too hurt to fight: running from a ${shortId(nearest.type)} @ ${fmtPos(nearest)}`);
+      from = nearest;
+      if (!(await flee(rt, self, nearest))) break;
+    }
+    await ctx.sleep(100);
+  }
+  await rt.body.navStop();
+}
+
+const LID = /:(dirt|cobblestone|cobbled_deepslate|stone|deepslate|granite|diorite|andesite|tuff|netherrack|\w+_planks|\w+_log)$/;
+/** Deep enough that the lid has ground on its sides to hold on to. */
+const HIDEOUT_DEPTH = 3;
+
+/** Shuffle to the middle of the block: a player is 0.6 wide, and off-centre stays hanging on the edge of a hole. */
+async function centre(rt: AgentRuntime, ctx: JobContext, cell: Pos): Promise<void> {
+  const middle = { x: cell.x + 0.5, z: cell.z + 0.5 };
+  for (let i = 0; i < 5; i++) {
+    const s = await rt.body.self();
+    const off = Math.hypot(middle.x - s.x, middle.z - s.z);
+    if (Math.abs(middle.x - s.x) < 0.17 && Math.abs(middle.z - s.z) < 0.17) return;
+    await rt.body.lookAt({ x: middle.x, y: s.y + 1.62, z: middle.z });
+    await rt.body.setInput({ forward: true, back: false, sneak: true });
+    // Sneaking covers about 1.3 blocks a second; stopping takes a moment itself.
+    await ctx.sleep(Math.max(30, (off / 1.3) * 1000 - 80));
+    await rt.body.stopMoving();
+    await ctx.sleep(80);
+  }
+}
+
+/** Dig straight down and close the hole overhead. Leaving it is up to the next walk, which digs out. */
+async function digIn(rt: AgentRuntime, ctx: JobContext, s: SelfState): Promise<boolean> {
+  const feet = { x: Math.floor(s.x), y: Math.floor(s.y + 0.2), z: Math.floor(s.z) };
+  const down = (n: number): Pos => ({ x: feet.x, y: feet.y - n, z: feet.z });
+  // Solid ground all the way, nothing wet beside it, and a floor under the bottom.
+  const cells: Pos[] = [];
+  for (let d = 1; d <= HIDEOUT_DEPTH; d++) {
+    const c = down(d);
+    cells.push(c, { ...c, x: c.x + 1 }, { ...c, x: c.x - 1 }, { ...c, z: c.z + 1 }, { ...c, z: c.z - 1 });
+  }
+  cells.push(down(HIDEOUT_DEPTH + 1));
+  const ground = await rt.body.blocks(cells);
+  if (!ground.every((b) => b.loaded && !b.air && (b.height ?? 0) >= 1 && (b.hardness ?? 1) >= 0 && !/water|lava/.test(b.id ?? ""))) return false;
+  ctx.log(`digging in @ ${fmtPos(feet)} to rest`);
+  await rt.body.navStop();
+  await centre(rt, ctx, feet);
+  for (let d = 1; d <= HIDEOUT_DEPTH; d++) {
+    const cell = down(d);
+    const [b] = await rt.body.blocks([cell], { tool: true });
+    if (b?.bestSlot !== undefined) await rt.body.selectHotbar(b.bestSlot);
+    await rt.body.lookAt({ x: cell.x + 0.5, y: cell.y + 0.5, z: cell.z + 0.5 });
+    await rt.body.breakBlock(cell);
+    if (!(await waitFor(ctx, async () => (await rt.body.self()).y <= cell.y + 0.3, 6000, 50))) return false;
+  }
+  const lid = down(1);
+  const inv = await rt.body.inventory();
+  const block = allItems(inv).find((i) => LID.test(i.id));
+  if (!block) return false;
+  return withInHand(rt, inv, block.slot, async () => {
+    await rt.body.placeAt(lid, block.id);
+    return waitFor(ctx, async () => (await rt.body.blocks([lid]))[0]?.air === false, 1500, 100);
+  });
 }
 
 // ----- fighting ---------------------------------------------------------------------------------
@@ -205,6 +308,7 @@ export const NEUTRAL = /:(enderman|zombified_piglin|piglin|spider|cave_spider)$/
 /** Shoot from a distance; answered when they hit. */
 const ARCHER = /:(skeleton|stray|bogged|parched|pillager)$/;
 const ARCHER_RANGE = 16;
+const SPIDER = /:(cave_)?spider$/;
 const isCreeper = (e: NearbyEntity) => /:creeper$/.test(e.type);
 /** A creeper lights its fuse within 3 blocks; it goes out when the target is more than 7 away. */
 const CREEPER_NEAR = 6.5;
@@ -259,6 +363,13 @@ export class Guard {
     }
     await this.duel(target);
     return "moved";
+  }
+
+  /** Take on a mob that is coming, before it gets the first bite. */
+  async fight(foe: NearbyEntity): Promise<void> {
+    await this.rt.body.lookAt({ x: foe.x, y: foe.y + 0.5, z: foe.z });
+    if (foe.distance <= 5) await this.duel(foe);
+    else await this.ctx.sleep(100);
   }
 
   /** Stop for a melee fight: hit at full strength and step back in between, until nothing hostile is close. */

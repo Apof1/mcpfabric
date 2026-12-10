@@ -95,8 +95,9 @@ Jobs look after the body, the kind of "modes" Mindcraft runs underneath the lang
 
 - **Food and rest.** Before each step a job eats when food is down to 14 (or health is down and food
   too low to heal): the food that fills best without waste, never what poisons, golden apples only at
-  low health. When health drops to the limit (6 by default) and nothing hostile is near, it rests until
-  it has healed some. If that does not help, the job stops with a clear reason.
+  low health. When health drops to the limit (6 by default), it rests until it has healed some; with
+  monsters about it first digs itself in and closes the hole. If that does not help, the job stops with
+  a clear reason.
 - **Self-defence.** When a hostile mob gets within melee range, a job stops to fight it: it hits at full
   attack strength with the best sword or axe and steps back in between, then goes on with its work. Endermen,
   zombified piglins, piglins and spiders are only hit back. Without the reflex, mobs keep pushing the
