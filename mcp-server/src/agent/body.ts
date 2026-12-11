@@ -28,6 +28,9 @@ export interface SelfState extends Pos {
   gameMode: string;
   onGround: boolean;
   inWater: boolean;
+  /** Gliding with an elytra; missing with an older mod. */
+  fallFlying?: boolean;
+  motion?: { x: number; y: number; z: number };
   selectedSlot: number;
   /** In a bed; missing with an older mod. */
   sleeping?: boolean;
@@ -263,6 +266,16 @@ export class Body {
     return this.bridge.call("control.stop");
   }
 
+  /** One right-click with the held item (fire a rocket, put on an elytra). */
+  useItem(): Promise<{ target?: string; result?: string }> {
+    return this.bridge.call("interact.useItem");
+  }
+
+  /** One jump, like a tap of the key. */
+  jump(): Promise<unknown> {
+    return this.bridge.call("control.jumpOnce");
+  }
+
   /** Hold the use key with the held item (eat, drink, draw a bow); ok is false when nothing started. */
   startUsing(): Promise<{ ok?: boolean }> {
     return this.bridge.call("control.startUsing");
@@ -306,6 +319,11 @@ export class Body {
 
   selectHotbar(slot: number): Promise<unknown> {
     return this.bridge.call("inventory.selectHotbar", { slot });
+  }
+
+  /** Throw the items of a player-inventory slot (0-8 hotbar, 9-35 main) the way the player faces. */
+  dropSlot(slot: number, wholeStack = true): Promise<unknown> {
+    return this.bridge.call("inventory.dropSlot", { slot, wholeStack });
   }
 
   /** Swap two player-inventory slots (0-8 hotbar, 9-35 main). */
