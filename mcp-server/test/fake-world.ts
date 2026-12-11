@@ -261,12 +261,14 @@ export class FakeWorld implements Bridge {
         return { ok: true };
       }
       case "control.setInput": {
-        // Walking backwards from the nearest mob.
+        // Walking backwards from the nearest mob, or forwards to it (the bot faces its target);
+        // never closer than 1.5 blocks. Strafing is not modelled.
         const mob = [...this.mobs].sort((a1, b1) => Math.hypot(a1.x - p.x, a1.z - p.z) - Math.hypot(b1.x - p.x, b1.z - p.z))[0];
-        if (a.back && mob) {
+        if (mob && (a.back || a.forward)) {
           const h = Math.hypot(p.x - mob.x, p.z - mob.z) || 1;
-          p.x += (p.x - mob.x) / h;
-          p.z += (p.z - mob.z) / h;
+          const step = a.back ? 1 : -Math.min(1, Math.max(0, h - 1.5));
+          p.x += ((p.x - mob.x) / h) * step;
+          p.z += ((p.z - mob.z) / h) * step;
         }
         return "ok";
       }
@@ -331,7 +333,8 @@ export class FakeWorld implements Bridge {
         const held = this.slots.get(p.selected);
         if (!held) throw new BridgeError({ code: "bad_request", message: "The main hand holds no block" });
         if (Math.hypot(a.x + 0.5 - p.x, a.y + 0.5 - (p.y + 1.62), a.z + 0.5 - p.z) > 5.5) return { result: "OUT_OF_REACH", placed: false };
-        if (this.blockAt(a as P)) return { result: "OCCUPIED", placed: false };
+        const there = this.blockAt(a as P);
+        if (there && !/^minecraft:(water|short_grass|tall_grass)(\[|$)/.test(there)) return { result: "OCCUPIED", placed: false };
         const wanted = String(a.state).includes(":") ? String(a.state) : `minecraft:${a.state}`;
         const base = wanted.replace(/\[.*$/, "");
         if (base.replace(/wall_torch$/, "torch") !== held.id) return { result: "NO_CLICK_GIVES_THAT_STATE", placed: false, reachable: [held.id] };
