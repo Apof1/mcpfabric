@@ -196,6 +196,18 @@ test("travel_to reaches a remembered place; unreachable targets fail cleanly", a
   assert.match(await tool("job_cancel"), /cancelled job/);
 });
 
+test("travel_to digs stairs up out of a deep cave with no walking route", async () => {
+  const { world, tool } = setup();
+  world.give("minecraft:stone_pickaxe", 1, 0).give("minecraft:cobblestone", 32, 1);
+  for (let x = -1; x <= 1; x++) for (let z = -1; z <= 13; z++) for (let y = 64; y <= 76; y++) if (!(x === 0 && z === 0 && y < 66)) world.set({ x, y, z }, "minecraft:stone");
+  world.noPathBelow = 74;
+  const out = await tool("travel_to", { x: 0, y: 74, z: 14, allowDig: true, waitSeconds: 50 });
+  assert.match(out, /\[done\][\s\S]*arrived near/);
+  assert.match(out, /digging stairs up to 74/);
+  assert.match(out, /climbed 10 steps up/);
+  assert.ok(world.player.y >= 74, `on top, at y ${world.player.y}`);
+});
+
 test("job manager: one job at a time, cancel, wait", async () => {
   const jobs = new JobManager();
   const job = jobs.start("wait", "sleep", async (ctx) => {
@@ -365,4 +377,25 @@ test("a job leaves a creeper's range between hits, then goes on with its work", 
   assert.match(out, /keeping away/);
   assert.match(out, /\[done\][\s\S]*broke 1\/1 oak_log/);
   assert.ok(farthest > 7, `it got out of the fuse range (${farthest.toFixed(1)})`);
+});
+
+test("a job under water swims up for air before it runs out", async () => {
+  const { world, tool } = setup();
+  world.give("minecraft:stone_pickaxe", 1, 0);
+  world.set({ x: 3, y: 64, z: 0 }, "minecraft:stone");
+  Object.assign(world.player, { inWater: true, air: 60, y: 58 });
+  const out = await tool("collect_blocks", { blocks: ["stone"], count: 1, waitSeconds: 30 });
+  assert.match(out, /out of breath under water \(air 60\/300\): swimming up/);
+  assert.equal(world.player.air, 300);
+});
+
+test("a tunnel throws away rubble when the inventory is full and goes on", async () => {
+  const { world, tool } = setup();
+  world.give("minecraft:stone_pickaxe", 1, 0).give("minecraft:torch", 5, 1).give("minecraft:cobblestone", 64, 2);
+  for (let slot = 3; slot < 36; slot++) world.give("minecraft:cobbled_deepslate", 64, slot);
+  for (let z = 1; z <= 4; z++) for (const y of [64, 65]) world.set({ x: 0, y, z }, "minecraft:stone");
+  const out = await tool("mine_tunnel", { direction: "south", length: 3, comeBack: false, waitSeconds: 50 });
+  assert.match(out, /inventory full: threw away cobbled_deepslate×2112/);
+  assert.match(out, /\[done\][\s\S]*done: 3m of tunnel/);
+  assert.equal(world.count("minecraft:cobblestone") >= 64, true, "a stack kept for pillars");
 });

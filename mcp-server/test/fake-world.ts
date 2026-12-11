@@ -19,7 +19,7 @@ const HARD_NEEDS_PICK = /(stone|_ore)$/;
 
 export class FakeWorld implements Bridge {
   blocks = new Map<string, string>();
-  player = { x: 0.5, y: 64, z: 0.5, health: 20, food: 20, dimension: "minecraft:overworld", selected: 0, sleeping: false };
+  player = { x: 0.5, y: 64, z: 0.5, health: 20, food: 20, dimension: "minecraft:overworld", selected: 0, sleeping: false, inWater: false, air: 300 };
   dayTime = 1000;
   /** Worn items by equipment slot name. */
   worn: Record<string, { id: string; count: number } | undefined> = {};
@@ -33,6 +33,8 @@ export class FakeWorld implements Bridge {
   containers = new Map<string, Map<number, { id: string; count: number }>>();
   recipes: Recipe[] = [];
   unreachable = new Set<string>();
+  /** The walker finds no path further than a step while the player stands below this level (a deep cave); walking keeps the level then. */
+  noPathBelow?: number;
   /** Reachable only by digging. */
   walled = new Set<string>();
   /** How many blocks a fresh drop falls, one per look at the entities; no path leads to it meanwhile. */
@@ -123,7 +125,7 @@ export class FakeWorld implements Bridge {
       case "session.info":
         return { worldId: this.worldId, kind: "singleplayer", name: "test" };
       case "player.getState":
-        return { x: p.x, y: p.y, z: p.z, yaw: 0, pitch: 0, health: p.health, maxHealth: 20, food: p.food, sleeping: p.sleeping, dimension: p.dimension, gameMode: "survival", onGround: true, inWater: false, selectedSlot: p.selected, ...(this.lastDeath ? { lastDeath: this.lastDeath } : {}) };
+        return { x: p.x, y: p.y, z: p.z, yaw: 0, pitch: 0, health: p.health, maxHealth: 20, food: p.food, sleeping: p.sleeping, dimension: p.dimension, gameMode: "survival", onGround: !p.inWater, inWater: p.inWater, air: p.air, maxAir: 300, selectedSlot: p.selected, ...(this.lastDeath ? { lastDeath: this.lastDeath } : {}) };
       case "events.getRecent":
         return { events: this.events.filter((e) => e.id > a.sinceId && (a.types as string[]).includes(e.type)), lastId: this.events.at(-1)?.id ?? 0 };
       case "screen.close":
@@ -194,12 +196,14 @@ export class FakeWorld implements Bridge {
         this.paths.push({ ...a });
         const target = { x: a.x, y: a.y, z: a.z };
         const midAir = this.drops.some((d) => d.fall > 0 && key(d) === key(target));
+        if (this.noPathBelow !== undefined && p.y < this.noPathBelow && Math.hypot(a.x - p.x, a.z - p.z) > 3) throw new BridgeError({ code: "not_found", message: "No path found" });
         if (midAir || this.unreachable.has(key(target)) || (a.allowDig === false && this.walled.has(key(target)))) throw new BridgeError({ code: "not_found", message: "No path found" });
         // Arrive on the target when asked to get closer than a block, else next to it.
         const onTop = (a.reachRadius ?? 1) < 1;
         p.x = Math.floor(a.x) + (onTop ? 0.5 : 1.5);
         p.z = Math.floor(a.z) + 0.5;
-        p.y = 64;
+        // Stepping onto an exact cell (a stair step) changes level; otherwise stay on the flat ground.
+        p.y = onTop && a.y !== undefined ? Math.floor(a.y) : this.noPathBelow !== undefined ? p.y : 64;
         this.navState = "reached";
         // Like vanilla: items are picked up only when the player is right on them.
         for (const d of [...this.drops]) {
@@ -261,6 +265,11 @@ export class FakeWorld implements Bridge {
         return { ok: true };
       }
       case "control.setInput": {
+        // Swimming up: the head comes out and the lungs fill.
+        if (a.jump && p.inWater) {
+          p.y = Math.max(p.y, 62);
+          p.air = 300;
+        }
         // Walking backwards from the nearest mob, or forwards to it (the bot faces its target);
         // never closer than 1.5 blocks. Strafing is not modelled.
         const mob = [...this.mobs].sort((a1, b1) => Math.hypot(a1.x - p.x, a1.z - p.z) - Math.hypot(b1.x - p.x, b1.z - p.z))[0];

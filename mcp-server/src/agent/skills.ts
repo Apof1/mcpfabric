@@ -40,6 +40,7 @@ import type { Memory } from "./memory.js";
 import { poiTitle } from "./observe.js";
 import { collectRecipes, formatPlan, plan, type PlanStep } from "./planner.js";
 import type { AgentRuntime } from "./runtime.js";
+import { climbOut } from "./mining.js";
 import { Guard, readyTools, vitals, waitFor } from "./survival.js";
 import { chunkOf } from "./worldmap.js";
 
@@ -163,6 +164,13 @@ function noRouteHint(moves: Required<NavMoves>): string {
 }
 
 /** Walk to `target` in segments, re-planning around obstacles. */
+/** Blocks around a remembered base (a memory tagged "base" or "home") where travel does not dig. */
+const BASE_CARE = 24;
+/** A target this many blocks higher, with no walking route, is reached by digging stairs up. */
+const CLIMB_RISE = 8;
+/** Most levels one staircase climbs before the walker tries again. */
+const CLIMB_STEP = 48;
+
 export async function travel(rt: AgentRuntime, ctx: JobContext, target: Pos & { dim?: string }, opts: TravelOptions = {}): Promise<string> {
   const reach = opts.reach ?? 2;
   const minHealth = opts.minHealth ?? 6;
@@ -171,9 +179,32 @@ export async function travel(rt: AgentRuntime, ctx: JobContext, target: Pos & { 
   if (target.dim && target.dim !== first.dimension) {
     throw new JobFailure(`target is in ${target.dim} but you are in ${first.dimension}; use a portal first`);
   }
-  const moves = navMoves(opts);
+  let moves = navMoves(opts);
+  // Around a base, walk through doors instead of through walls: no digging or pillaring there
+  // unless the caller asked for it (a job once dug its way out of the house through a window).
+  const nearBase = (p: Pos) =>
+    rt.memory.inBox(world, first.dimension, p.x - BASE_CARE, p.x + BASE_CARE, p.z - BASE_CARE, p.z + BASE_CARE).some((m) => m.tags.includes("base") || m.tags.includes("home"));
+  let careful = opts.allowDig === undefined && (nearBase(first) || nearBase(target));
+  if (careful) moves = { ...moves, allowDig: false, allowPillar: opts.allowPillar ?? false };
   let failures = 0;
   let segments = 0;
+  let climbs = 0;
+  // Far below the target (a deep cave, a mine) the walker's segments find no way up: dig
+  // stairs toward it instead, then walk on from the top.
+  const climb = async (self: SelfState): Promise<boolean> => {
+    if (!moves.allowDig || careful || target.y - self.y < CLIMB_RISE || climbs >= 6) return false;
+    climbs++;
+    const y = Math.min(Math.floor(target.y), Math.floor(self.y) + CLIMB_STEP);
+    ctx.log(`no walking route up to level ${Math.floor(target.y)}: digging stairs up to ${y}`);
+    try {
+      ctx.log(await climbOut(rt, ctx, { y, toward: target, maxSeconds: 300 }));
+      return true;
+    } catch (err) {
+      if (!(err instanceof JobFailure)) throw err;
+      ctx.log(`stairs up failed: ${err.message}`);
+      return false;
+    }
+  };
   for (let i = 0; i < 300; i++) {
     ctx.checkpoint();
     const self = await vitals(rt, ctx, minHealth);
@@ -194,8 +225,20 @@ export async function travel(rt: AgentRuntime, ctx: JobContext, target: Pos & { 
       }
     }
     if (!started) {
+      if (await climb(self)) {
+        failures = 0;
+        continue;
+      }
       failures++;
       ctx.log(`no path from ${fmtPos(self)} (${candidates.length} waypoints tried)`);
+      if (failures >= 3 && careful) {
+        // No way without digging after all: dig, rather than give up.
+        careful = false;
+        moves = navMoves(opts);
+        failures = 0;
+        ctx.log("no way around near the base: digging after all");
+        continue;
+      }
       if (failures >= 3) {
         throw new JobFailure(`no route toward ${fmtPos(target)} from ${fmtPos(self)}: ${noRouteHint(moves)}`);
       }
@@ -209,6 +252,10 @@ export async function travel(rt: AgentRuntime, ctx: JobContext, target: Pos & { 
     } else if (end !== "interrupted") {
       failures++;
       ctx.log(`segment toward ${fmtPos(started.pos)} ended: ${end}`);
+      if (failures >= 2 && (await climb(await rt.body.self()))) {
+        failures = 0;
+        continue;
+      }
       if (failures >= 4) throw new JobFailure(`navigation keeps failing near ${fmtPos(self)} (${end})`);
     }
     // Keep the map growing along the way so later waypoints know the terrain height.
@@ -465,12 +512,37 @@ export async function pickUpDrops(
     if (!walked && dig) walked = await walkToDrop(rt, ctx, target, true);
     if (!walked) unreachable.add(drop.uuid);
     // Fresh drops cannot be picked up for 10 ticks; wait until the inventory actually grows.
-    if (await waitFor(ctx, async () => totalItems(await rt.body.itemCounts()) > carried, walked ? 1500 : 500, 250)) {
+    let grew = await waitFor(ctx, async () => totalItems(await rt.body.itemCounts()) > carried, walked ? 1500 : 500, 250);
+    if (!grew && (await swimUpTo(rt, ctx, drop))) {
+      unreachable.delete(drop.uuid);
+      grew = await waitFor(ctx, async () => totalItems(await rt.body.itemCounts()) > carried, 1000, 250);
+    }
+    if (grew) {
       got = true;
       carried = totalItems(await rt.body.itemCounts());
     }
   }
   return got;
+}
+
+/**
+ * A drop floating on the water above a player who walked the bottom: swim up to it. True when it
+ * tried. Without this the player waited on the lake bed for things that float, and drowned.
+ */
+async function swimUpTo(rt: AgentRuntime, ctx: JobContext, drop: NearbyEntity): Promise<boolean> {
+  const self = await rt.body.self();
+  if (!self.inWater || drop.y < self.y + 1) return false;
+  await rt.body.lookAt({ x: drop.x, y: drop.y, z: drop.z });
+  await rt.body.setInput({ jump: true, forward: horizontalDistance(self, drop) > 0.8 });
+  try {
+    await waitFor(ctx, async () => {
+      const s = await rt.body.self();
+      return !s.inWater || s.y >= drop.y - 1 || horizontalDistance(s, drop) < 0.6;
+    }, 6000, 200);
+  } finally {
+    await rt.body.setInput({ jump: false, forward: false });
+  }
+  return true;
 }
 
 /** The drop once it lies still: there is no path to an item in mid-air. Undefined when it is gone. */

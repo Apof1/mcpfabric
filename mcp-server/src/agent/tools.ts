@@ -30,7 +30,7 @@ import { formatJob, JobFailure, type JobContext } from "./jobs.js";
 import { breed, farm, fetchItem, store } from "./homestead.js";
 import { listen, type Hearing } from "./listen.js";
 import { formatMemory, MEMORY_KINDS, MEMORY_STATUSES, SentLedger, type Memory, type MemoryKind } from "./memory.js";
-import { mineTunnel } from "./mining.js";
+import { branchMine, climbOut, mineTunnel } from "./mining.js";
 import { formatObserveReport } from "./observe.js";
 import { flyTo } from "./elytra.js";
 import { equipBest, fight, follow, giveItems, recoverItems, sleepTillMorning, standGuard } from "./chores.js";
@@ -202,6 +202,22 @@ export const AGENT_TOOLS: AgentToolDef[] = [
       if (job) lines.push(job.owner === undefined || job.owner === session.id ? formatJob(job) : "job: another MCP session is running one");
       const skills = rt.scripts ? briefSkills(rt.skills.list(world)) : undefined;
       if (skills) lines.push(skills);
+      // Lessons: what went wrong lately, so the same mistake is not made twice.
+      const failed = rt.memory
+        .recall(world, { kinds: ["event"], tags: ["failed"], limit: 20 })
+        .map((s) => s.memory)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const seen = new Set<string>();
+      const lessons = failed.filter((m) => {
+        const why = (m.body || m.title).replace(/[-\d]+ [-\d]+ [-\d]+/g, "#").slice(0, 60);
+        if (seen.has(why)) return false;
+        seen.add(why);
+        return true;
+      }).slice(0, 5);
+      if (lessons.length > 0) {
+        lines.push("lately went wrong (avoid repeating):");
+        for (const m of lessons) lines.push(`  ${m.title.replace(/^\[[^\]]*\] /, "").slice(0, 60)}: ${(m.body || "").split("\n")[0]!.slice(0, 140)}`);
+      }
       const nearby = rt.memory.recall(world, { near: at, radius: 160, limit: 8, kinds: ["place", "container", "note", "skill"] });
       if (nearby.length > 0) {
         lines.push("nearby memory:");
@@ -797,7 +813,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
       place: z.number().int().optional().describe("Memory id of a place to go to instead of coordinates."),
       reach: z.number().min(0.5).max(16).optional().default(2),
       sprint: z.boolean().optional(),
-      allowDig: z.boolean().optional().default(true).describe("Dig through blocks when going around is longer."),
+      allowDig: z.boolean().optional().describe("Dig through blocks when going around is longer; default yes, but not near a remembered base (a memory tagged base or home) unless there is no other way."),
       allowPillar: z.boolean().optional().default(true).describe("Pillar up on throwaway blocks from the hotbar."),
       allowSwim: z.boolean().optional().default(true).describe("Swim across water."),
     },
@@ -968,6 +984,42 @@ export const AGENT_TOOLS: AgentToolDef[] = [
     inputSchema: {},
     annotations: WRITE,
     job: async (rt) => ({ kind: "recover", summary: "dropped items", run: (ctx) => recoverItems(rt, ctx) }),
+  }),
+  jobTool({
+    name: "climb_out",
+    title: "Dig a staircase up (job)",
+    description:
+      "Background job: dig a staircase up to open sky (or to level y), placing blocks where a step is missing and turning away from water and lava. The way out of a mine or a cave when no path leads back.",
+    inputSchema: {
+      y: z.number().int().min(-64).max(320).optional().describe("Stop at this level instead of at open sky."),
+      maxSeconds: z.number().int().min(30).max(1800).optional().default(600),
+    },
+    annotations: WRITE,
+    job: async (rt, args) => ({
+      kind: "climb",
+      summary: args.y !== undefined ? `up to level ${args.y}` : "up to the sky",
+      run: (ctx) => climbOut(rt, ctx, args),
+    }),
+  }),
+  jobTool({
+    name: "branch_mine",
+    title: "Branch-mine for ores (job)",
+    description:
+      "Background job: dig a staircase down to a level (diamonds: around -59), a main tunnel and every few blocks a branch to the left and to the right, lit and walked back, mining the ores in their walls; then walk back up. Stops when the inventory is full or the pickaxe is about to break.",
+    inputSchema: {
+      y: z.number().int().min(-64).max(320).optional().describe("Level of the tunnels; default: where you stand."),
+      direction: z.enum(["north", "east", "south", "west"]).optional().describe("Of the main tunnel; default: where you look."),
+      branches: z.number().int().min(1).max(30).optional().default(6).describe("Pairs of side branches."),
+      branchLength: z.number().int().min(2).max(64).optional().default(12),
+      spacing: z.number().int().min(2).max(8).optional().default(3),
+      maxSeconds: z.number().int().min(60).max(3600).optional().default(1500),
+    },
+    annotations: WRITE,
+    job: async (rt, args) => ({
+      kind: "mine",
+      summary: `branches${args.y !== undefined ? ` at level ${args.y}` : ""}`,
+      run: (ctx) => branchMine(rt, ctx, args),
+    }),
   }),
   jobTool({
     name: "fly_to",
@@ -1146,6 +1198,24 @@ export const AGENT_TOOLS: AgentToolDef[] = [
       const job = await rt.jobs.cancel(args.id, session.id);
       if (job) return `cancelled job #${job.id} (${job.kind})`;
       return rt.jobs.running() ? "no running job of this session (another MCP session's job is running)" : "no running job";
+    },
+  },
+  {
+    name: "idle_guard",
+    title: "Guard the player between jobs",
+    description:
+      "Turn the idle guard on or off (MCPFABRIC_IDLE_GUARD turns it on at start). While no job runs it looks around every second: a monster close or damage taken starts a short defence job, running out of breath under water a swim up. Without it a player waiting for orders does nothing. nightHome (MCPFABRIC_NIGHT_HOME at start): after 30 s idle at night with no other player within 24 blocks, walk to the nearest memory tagged home or base and sleep there, once a night.",
+    inputSchema: {
+      on: z.boolean(),
+      nightHome: z.boolean().optional().describe("Go home and sleep when left idle at night; unchanged when left out."),
+    },
+    annotations: STEER,
+    run: async (rt, _session, args) => {
+      if (args.nightHome !== undefined) rt.idleGuard.nightHome = args.nightHome;
+      if (args.on) rt.idleGuard.start();
+      else rt.idleGuard.stop();
+      const err = rt.idleGuard.lastError;
+      return `idle guard ${rt.idleGuard.on ? "on" : "off"}, night-home ${rt.idleGuard.nightHome ? "on" : "off"}${err ? ` (last look failed: ${err})` : ""}`;
     },
   },
 

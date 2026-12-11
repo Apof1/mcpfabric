@@ -56,6 +56,10 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     assert.match(brief, /^# brief · world sp:test · memory 0 entries · map 0 chunks/);
     assert.match(brief, /inventory: oak_log×3/);
     assert.match(brief, /goal: #1 Build a hut/);
+    assert.doesNotMatch(brief, /lately went wrong/);
+    // A failed job is a lesson for the next brief.
+    assert.match(await tool("collect_blocks", { blocks: ["diamond_ore"], count: 1, dig: false, radius: 8, waitSeconds: 20 }), /\[failed\]/);
+    assert.match(await tool("agent_brief"), /lately went wrong \(avoid repeating\):\n  collect failed: [^\n]*diamond_ore/);
     assert.match(brief, /map: nothing mapped here yet/);
   },
   observe: async ({ world, rt, tool }) => {
@@ -166,6 +170,12 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     assert.match(out, /\[done\]/);
     assert.ok(Math.hypot(world.player.x - 30, world.player.z + 12) < 4, "the player arrived");
     await assert.rejects(tool("travel_to", { x: 5 }), /give x and z/);
+    assert.ok(world.paths.some((p) => p.allowDig !== false), "away from any base it may dig");
+    // Near a remembered base it walks around (through the door), not through the walls.
+    await tool("remember", { kind: "place", title: "Home", tags: ["base"] });
+    world.paths.length = 0;
+    assert.match(await tool("travel_to", { x: 40, z: -10, waitSeconds: 30 }), /\[done\]/);
+    assert.ok(world.paths.length > 0 && world.paths.every((p) => p.allowDig === false), "no digging near the base");
   },
   explore: async ({ world, rt, tool }) => {
     const out = await tool("explore", { legs: 1, waitSeconds: 30 });
@@ -262,6 +272,36 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     world.give("minecraft:elytra", 1, 5);
     assert.match(await tool("fly_to", { x: 100, z: 0, waitSeconds: 20 }), /\[failed\][\s\S]*no firework rockets/);
   },
+  idle_guard: async ({ world, rt, tool }) => {
+    assert.equal(await tool("idle_guard", { on: true }), "idle guard on, night-home off");
+    assert.equal(await rt.idleGuard.tick(), undefined, "nothing around: nothing to do");
+    world.mobs.push({ uuid: "zombie-1", type: "minecraft:zombie", x: 3, y: 64, z: 0.5, health: 5 });
+    world.give("minecraft:iron_sword", 1, 0);
+    assert.equal(await rt.idleGuard.tick(), "zombie close");
+    assert.match(await tool("job_status", { waitSeconds: 30 }), /reflex \[done\][\s\S]*defended itself while idle \(1 fight\)/);
+    assert.equal(world.mobs.length, 0);
+    Object.assign(world.player, { inWater: true, air: 40 });
+    assert.equal(await rt.idleGuard.tick(), "out of breath");
+    assert.match(await tool("job_status", { waitSeconds: 30 }), /came up for air/);
+    Object.assign(world.player, { inWater: false, air: 300 });
+
+    // Night-home: idle at night, nobody near, a remembered home: walk there and sleep.
+    assert.equal(await tool("idle_guard", { on: true, nightHome: true }), "idle guard on, night-home on");
+    rt.idleGuard.nightIdleMs = 0;
+    world.give("minecraft:red_bed", 1, 1);
+    await tool("remember", { kind: "place", title: "Home", tags: ["home"], x: 20, y: 64, z: 0 });
+    assert.equal(await rt.idleGuard.tick(), undefined, "day: stay");
+    world.dayTime = 14_000;
+    world.mobs.push({ uuid: "p-1", type: "minecraft:player", kind: "player", x: 3, y: 64, z: 1, health: 20 });
+    assert.equal(await rt.idleGuard.tick(), undefined, "a friend near: stay with them");
+    world.mobs.length = 0;
+    assert.equal(await rt.idleGuard.tick(), "night: going home");
+    assert.match(await tool("job_status", { waitSeconds: 50 }), /reflex \[done\][\s\S]*went home \(Home\) and slept until morning/);
+    assert.ok(Math.abs(world.player.x - 20) < 6, `walked home, at x ${world.player.x}`);
+    world.dayTime = 14_000;
+    assert.equal(await rt.idleGuard.tick(), undefined, "once a night");
+    assert.equal(await tool("idle_guard", { on: false, nightHome: false }), "idle guard off, night-home off");
+  },
   give_items: async ({ world, tool }) => {
     world.give("minecraft:bread", 5, 0).give("minecraft:iron_ingot", 3, 1).give("minecraft:stone_pickaxe", 1, 2);
     assert.match(await tool("give_items", { items: ["bread"], waitSeconds: 20 }), /\[failed\][\s\S]*no player within 48m/);
@@ -285,6 +325,10 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     assert.equal(world.count("minecraft:string"), 0);
     assert.equal(world.count("minecraft:cobblestone"), 64, "one stack stays for pillars");
     assert.equal(world.count("minecraft:bread"), 3);
+    // With an elytra in the bag the rockets stay too.
+    world.give("minecraft:elytra", 1, 6).give("minecraft:firework_rocket", 16, 7).give("minecraft:raw_gold", 2, 8);
+    assert.match(await tool("store_items", { waitSeconds: 30 }), /\[done\][\s\S]*stored raw_gold×2/);
+    assert.equal(world.count("minecraft:firework_rocket"), 16);
     assert.equal(world.count("minecraft:stone_pickaxe"), 1);
     assert.match(await tool("store_items", { waitSeconds: 10 }), /nothing to put away/);
   },
@@ -327,6 +371,24 @@ const AGENT_TOOL_CASES: Record<string, (h: Harness) => Promise<void>> = {
     assert.notEqual(world.blocks.get("0,64,7"), "minecraft:stone");
     assert.equal(world.blocks.get("0,64,8"), "minecraft:stone", "the block next to the lava stays shut");
     assert.ok([...world.blocks.values()].includes("minecraft:torch"), "lit");
+  },
+  climb_out: async ({ world, tool }) => {
+    world.give("minecraft:stone_pickaxe", 1, 0).give("minecraft:cobblestone", 16, 1);
+    for (let x = -1; x <= 5; x++) for (let z = -1; z <= 5; z++) for (let y = 64; y <= 70; y++) if (!(x === 0 && z === 0 && y < 66)) world.set({ x, y, z }, "minecraft:stone");
+    const out = await tool("climb_out", { y: 67, waitSeconds: 50 });
+    assert.match(out, /\[done\][\s\S]*climbed 3 steps up to \S+ 67 \S+/);
+  },
+  branch_mine: async ({ world, tool }) => {
+    world.give("minecraft:stone_pickaxe", 1, 0).give("minecraft:torch", 8, 1).give("minecraft:cobblestone", 16, 2);
+    for (let x = -4; x <= 4; x++) for (let z = 1; z <= 9; z++) for (const y of [64, 65]) world.set({ x, y, z }, "minecraft:stone");
+    world.set({ x: 2, y: 64, z: 2 }, "minecraft:coal_ore");
+    const out = await tool("branch_mine", { direction: "south", branches: 2, branchLength: 3, spacing: 3, waitSeconds: 50 });
+    assert.match(out, /\[done\][\s\S]*done: 2 pairs of 3m branches every 3 blocks, going south/);
+    assert.match(out, /branch 1 east: done: 3m of tunnel/);
+    assert.match(out, /branch 2 west: done: 3m of tunnel/);
+    assert.equal(world.count("minecraft:coal"), 1, "the ore in the wall of a branch");
+    assert.notEqual(world.blocks.get("-3,64,3"), "minecraft:stone", "a branch to the west");
+    assert.notEqual(world.blocks.get("3,64,6"), "minecraft:stone", "and one to the east further on");
   },
   listen_to_player: async ({ world, rt, session, tool }) => {
     let id = 0;
