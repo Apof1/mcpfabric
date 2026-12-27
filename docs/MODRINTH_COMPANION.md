@@ -2,7 +2,7 @@
 
 Slug: `mcp-companion` · License: MIT · Loader: Fabric · Game version: 26.4 · Environment: client and server
 Categories: Utility, Game Mechanics · Required dependency: Fabric API
-Source: https://github.com/TexaPY/mcpfabric · Issues: https://github.com/TexaPY/mcpfabric/issues
+Source: https://github.com/Apof1/mcpfabric · Issues: https://github.com/Apof1/mcpfabric/issues
 
 ## Summary
 

@@ -8,12 +8,12 @@
 Talk to it in the game chat, and it goes off and does the job on its own.
 
 [![Modrinth](https://img.shields.io/modrinth/dt/mcp-companion?logo=modrinth&label=Modrinth)](https://modrinth.com/mod/mcp-companion)
-[![Release](https://img.shields.io/github/v/release/TexaPY/mcpfabric?label=release)](https://github.com/TexaPY/mcpfabric/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Apof1/mcpfabric?label=release)](https://github.com/Apof1/mcpfabric/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Minecraft](https://img.shields.io/static/v1?label=Minecraft&message=26.4&color=62B47A)](#install)
 [![Loader](https://img.shields.io/static/v1?label=loader&message=Fabric&color=DBD0B4)](#install)
 
-[Download](https://github.com/TexaPY/mcpfabric/releases/latest) ·
+[Download](https://github.com/Apof1/mcpfabric/releases/latest) ·
 [Modrinth](https://modrinth.com/mod/mcp-companion) ·
 [Chat commands](#chat-commands) ·
 [Türkçe](#türkçe) ·
@@ -40,7 +40,7 @@ It only takes orders from you, it never digs up your home, and you can pause it 
 You need [Claude Desktop](https://claude.ai/download), and Minecraft: Java Edition **26.4** with
 [Fabric](https://fabricmc.net/use/installer/) on the computer the bot plays from.
 
-1. Put [`mcpfabric-1.2.0+26.4.jar`](https://github.com/TexaPY/mcpfabric/releases/latest) and
+1. Put [`mcpfabric-1.2.0+26.4.jar`](https://github.com/Apof1/mcpfabric/releases/latest) and
    [Fabric API](https://modrinth.com/mod/fabric-api) in that Minecraft's `mods` folder, and start the game.
 2. On the first title screen the mod asks whether to install the Claude extension: press
    **Install**. A folder opens with `mcp-companion.mcpb` in it: drag that file into the Claude Desktop
@@ -53,7 +53,7 @@ Then open your world to LAN (or join a server), and tell Claude in Claude Deskto
 
 > The bot plays as its own Minecraft account, so it needs its own copy of the game running next to
 > yours, on your computer or another one. Missed the question? Type `/mcpfabric extension`. The
-> extension is also on its own in the [releases](https://github.com/TexaPY/mcpfabric/releases/latest).
+> extension is also on its own in the [releases](https://github.com/Apof1/mcpfabric/releases/latest).
 
 <p align="center"><img src="docs/assets/companion-house.png" alt="A small wooden house the bot built on its own, next to a fenced animal pen" width="560"><br>
 <sub>A house and an animal pen the bot built on its own (<code>claude build a house</code>, <code>claude animal pen</code>).</sub></p>
